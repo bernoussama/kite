@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if Rust workspace exists
+        id: has_cargo
+        run: echo "exists=$(test -f Cargo.toml && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - if: steps.has_cargo.outputs.exists == 'true'
+        name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libasound2-dev libdbus-1-dev
+      - if: steps.has_cargo.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: steps.has_cargo.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+      - if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo test --workspace

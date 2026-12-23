@@ -1,0 +1,3 @@
+# Kite pillar gate config (comma-separated globs per key)
+always: crates/core/src/safety.rs, crates/core/src/os.rs, crates/core/src/action.rs, crates/core/src/coords.rs, crates/overlay/src/**
+ignore: docs/**
