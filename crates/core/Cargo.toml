@@ -1,0 +1,20 @@
+[package]
+name = "kite-core"
+description = "OS-neutral types, ScreenGraph and safety policy for Kite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `pure` keeps cross-target checks free of a C toolchain.
+blake3 = { version = "1.8", features = ["pure"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

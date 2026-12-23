@@ -1,0 +1,225 @@
+//! Displays and windows from `hyprctl`, pixels from `grim`.
+
+use super::{atspi, wayland};
+use crate::tool;
+use kite_core::coords::{DisplayRect, GlobalRect};
+use kite_core::os::{PlatformError, Result, ScreenCapture, WindowQuery};
+use kite_core::screen_graph::{Frame, WindowIdentity};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::process::Command;
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Deserialize)]
+struct Monitor {
+    name: String,
+    /// Mode size in physical pixels, before rotation.
+    width: f64,
+    height: f64,
+    /// Logical position; negative left of or above the origin.
+    x: f64,
+    y: f64,
+    scale: f64,
+    transform: u8,
+    focused: bool,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(rename = "mirrorOf", default)]
+    mirror_of: String,
+}
+
+impl Monitor {
+    fn display(self) -> DisplayRect {
+        // Odd transforms are the quarter turns.
+        let (w, h) = if self.transform % 2 == 1 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        let logical = |px: f64| (px / self.scale).round();
+        DisplayRect {
+            name: self.name,
+            rect: GlobalRect::new(self.x, self.y, logical(w), logical(h)),
+            scale: self.scale,
+            focused: self.focused,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Client {
+    address: String,
+    pid: i64,
+    at: [f64; 2],
+    size: [f64; 2],
+    title: String,
+    class: String,
+    mapped: bool,
+    hidden: bool,
+    #[serde(rename = "focusHistoryID")]
+    focus_order: i64,
+}
+
+impl Client {
+    fn identity(self) -> Option<WindowIdentity> {
+        Some(WindowIdentity {
+            process: atspi::process(u32::try_from(self.pid).ok()?)?,
+            address: self.address,
+            title: self.title,
+            class: self.class,
+            bounds: GlobalRect::new(self.at[0], self.at[1], self.size[0], self.size[1]),
+        })
+    }
+}
+
+fn hyprctl<T: DeserializeOwned>(request: &str) -> Result<T> {
+    let json = tool::run(Command::new("hyprctl").args(["-j", request]), &[], TIMEOUT)?;
+    parse(request, &json)
+}
+
+fn parse<T: DeserializeOwned>(request: &str, json: &[u8]) -> Result<T> {
+    serde_json::from_slice(json)
+        .map_err(|e| PlatformError::Unavailable(format!("hyprctl {request}: {e}")))
+}
+
+fn parse_displays(json: &[u8]) -> Result<Vec<DisplayRect>> {
+    let monitors: Vec<Monitor> = parse("monitors", json)?;
+    let shown = |m: &Monitor| !m.disabled && matches!(m.mirror_of.as_str(), "" | "none");
+    Ok(monitors
+        .into_iter()
+        .filter(shown)
+        .map(Monitor::display)
+        .collect())
+}
+
+/// Fails unless this process is inside a live Hyprland session.
+pub(super) fn version() -> Result<String> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: String,
+    }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return Err(PlatformError::Unavailable("not a Hyprland session".into()));
+    }
+    Ok(format!(
+        "Hyprland {}",
+        hyprctl::<Version>("version")?.version
+    ))
+}
+
+/// Capture for any compositor with a wlr or ext screencopy protocol. Only Hyprland
+/// also tells us which window is focused.
+pub struct WaylandCapture {
+    pub(super) hyprctl: bool,
+}
+
+impl ScreenCapture for WaylandCapture {
+    fn displays(&mut self) -> Result<Vec<DisplayRect>> {
+        if self.hyprctl {
+            let json = tool::run(
+                Command::new("hyprctl").args(["-j", "monitors"]),
+                &[],
+                TIMEOUT,
+            )?;
+            parse_displays(&json)
+        } else {
+            wayland::probe().map(|(_, displays)| displays)
+        }
+    }
+
+    fn capture(&mut self, display: &DisplayRect) -> Result<Frame> {
+        // By output, not by region: a region is resampled to the largest scale in the
+        // layout, an output is always its own pixels.
+        let mut grim = Command::new("grim");
+        grim.args(["-t", "ppm", "-o", &display.name, "-"]);
+        let frame = parse_ppm(&tool::run(&mut grim, &[], TIMEOUT)?)
+            .ok_or_else(|| PlatformError::Unavailable("grim returned an invalid image".into()))?;
+        let matches =
+            |px: u32, logical: f64| (f64::from(px) - logical * display.scale).abs() <= 2.0;
+        if !matches(frame.width(), display.rect.w) || !matches(frame.height(), display.rect.h) {
+            return Err(PlatformError::Unavailable(format!(
+                "{} changed size during capture",
+                display.name
+            )));
+        }
+        Ok(frame)
+    }
+
+    fn window(&mut self, query: WindowQuery) -> Result<Option<WindowIdentity>> {
+        if !self.hyprctl {
+            return Ok(None);
+        }
+        // `clients` for both queries: `activewindow` is `{}` when nothing is focused.
+        let clients: Vec<Client> = hyprctl("clients")?;
+        let window = clients
+            .into_iter()
+            .filter(|c| c.mapped && !c.hidden)
+            .filter(|c| match query {
+                WindowQuery::Focused => c.focus_order == 0,
+                WindowQuery::Of(process) => c.pid == i64::from(process.pid),
+            })
+            .min_by_key(|c| c.focus_order)
+            .and_then(Client::identity);
+        Ok(window.filter(|w| match query {
+            WindowQuery::Focused => true,
+            WindowQuery::Of(process) => w.process == process,
+        }))
+    }
+}
+
+/// Binary PPM as `grim` writes it: `P6 <width> <height> 255`, then RGB.
+fn parse_ppm(bytes: &[u8]) -> Option<Frame> {
+    let mut at = 0;
+    let mut field = || {
+        let len = bytes[at..].iter().position(u8::is_ascii_whitespace)?;
+        let text = std::str::from_utf8(&bytes[at..at + len]).ok()?;
+        at += len + 1;
+        Some(text)
+    };
+    if field()? != "P6" {
+        return None;
+    }
+    let (width, height) = (field()?.parse().ok()?, field()?.parse().ok()?);
+    if field()? != "255" {
+        return None;
+    }
+    Frame::new(width, height, bytes[at..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitors_keep_negative_origins_and_become_logical() {
+        let json = br#"[
+          {"name":"DP-1","width":1920,"height":1080,"x":1920,"y":-210,"scale":1.0,"transform":0,
+           "focused":true,"disabled":false,"mirrorOf":"none"},
+          {"name":"DP-2","width":3840,"height":2160,"x":-1440,"y":-600,"scale":1.5,"transform":1,
+           "focused":false,"disabled":false,"mirrorOf":"none"},
+          {"name":"DP-3","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"transform":0,
+           "focused":false,"disabled":false,"mirrorOf":"1"}]"#;
+        let displays = parse_displays(json).unwrap();
+        let rects: Vec<_> = displays.iter().map(|d| (d.name.as_str(), d.rect)).collect();
+        assert_eq!(
+            rects,
+            [
+                ("DP-1", GlobalRect::new(1920.0, -210.0, 1920.0, 1080.0)),
+                ("DP-2", GlobalRect::new(-1440.0, -600.0, 1440.0, 2560.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ppm_must_match_its_header() {
+        let frame = parse_ppm(b"P6\n2 1\n255\n\x0a\x20\x0dabc").unwrap();
+        assert_eq!(
+            (frame.width(), frame.height(), frame.rgb()),
+            (2, 1, &b"\x0a\x20\x0dabc"[..])
+        );
+        assert!(parse_ppm(b"P6\n2 1\n255\nabc").is_none());
+        assert!(parse_ppm(b"").is_none());
+    }
+}

@@ -1,0 +1,17 @@
+//! macOS seam. Compiles and reports what is missing; no backend yet.
+
+use kite_core::os::{Platform, PlatformError, Result};
+use std::path::PathBuf;
+
+const OS: &str = "macOS";
+
+pub fn detect_platform() -> Platform {
+    crate::unsupported::platform(OS)
+}
+
+pub fn request_stop() -> Result<PathBuf> {
+    Err(PlatformError::Unsupported {
+        os: OS,
+        feature: "the stop file",
+    })
+}
