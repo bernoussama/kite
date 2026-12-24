@@ -1,0 +1,553 @@
+//! The overlay application: turns what the user asks for into runs of the agent.
+
+use crate::stop::StopSwitch;
+use crate::voice::{self, Listen};
+use crate::{GuiArgs, gate, platform, provider};
+use kite_brain::config::{BrainConfig, HotkeyConfig};
+use kite_brain::provider::LlmProvider;
+use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent};
+use kite_core::action::RunMode;
+use kite_core::annotation::AnnotationBundle;
+use kite_core::coords::DisplayRect;
+use kite_core::os::{
+    Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowQuery,
+};
+use kite_core::screen_graph::{Frame, ProcessRef, WindowIdentity};
+use kite_core::session::Session;
+use kite_overlay::state::HudForm;
+use kite_overlay::{OverlayApp, OverlayController, UiMsg, UserIntent};
+use kite_platform::TakeoverPolicy;
+use kite_platform::hotkeys::{Chord, HotkeyEvent, Hotkeys};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+/// Time to let go of the mouse after pressing Run, before touching it stops the run.
+const HANDS_OFF: Duration = Duration::from_secs(1);
+
+pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
+    let (config, path) = match args.config {
+        Some(path) => (BrainConfig::from_file(&path)?, Some(path)),
+        None => (BrainConfig::load()?, BrainConfig::path()),
+    };
+    let displays = platform(args.fake).capabilities.displays;
+    if displays.is_empty() {
+        return Err("no display to draw on; `kite doctor` says what is missing".into());
+    }
+    let (app, ui, intents) = OverlayApp::new(&config, displays.clone());
+    if let Some(package) = args.bundle {
+        import(&ui, &displays, &package);
+    }
+    let kite = Kite {
+        hotkeys: Arc::new(bind_hotkeys(&ui, &config.hotkeys)),
+        ui,
+        config,
+        path,
+        displays,
+        fake: args.fake,
+        stop: StopSwitch::default(),
+    };
+    thread::spawn(move || kite.serve(intents));
+    Ok(app.run()?)
+}
+
+struct Kite {
+    ui: OverlayController,
+    hotkeys: Arc<Option<Hotkeys<Key>>>,
+    config: BrainConfig,
+    path: Option<PathBuf>,
+    displays: Vec<DisplayRect>,
+    fake: bool,
+    /// The latest run's.
+    stop: StopSwitch,
+}
+
+impl Kite {
+    fn begin(&mut self, display: Option<String>) -> Run {
+        self.stop = StopSwitch::default();
+        Run {
+            ui: self.ui.clone(),
+            hotkeys: self.hotkeys.clone(),
+            config: self.config.clone(),
+            stop: self.stop.clone(),
+            display,
+            fake: self.fake,
+        }
+    }
+
+    /// Nothing here may block: Stop and Cancel arrive through the same queue.
+    fn serve(mut self, intents: Receiver<UserIntent>) {
+        let voice = voice::start(self.ui.clone());
+        for intent in intents {
+            match intent {
+                UserIntent::Run { request, display } => {
+                    let run = self.begin(display);
+                    thread::spawn(move || run.perform(request));
+                }
+                UserIntent::Stop | UserIntent::CancelCountdown => self.stop.stop(),
+                // Approval changes nothing: the gate holds the action until its countdown ends.
+                UserIntent::ApproveCountdown => {}
+                UserIntent::Voice(on) => {
+                    let _ = voice.send(if on {
+                        Listen::Start(self.config.stt.clone())
+                    } else {
+                        Listen::Stop
+                    });
+                }
+                UserIntent::SaveSettings(config) => self.save(config),
+                UserIntent::Import(package) => import(&self.ui, &self.displays, &package),
+                UserIntent::Quit => self.ui.quit(),
+            }
+        }
+    }
+
+    fn save(&mut self, config: BrainConfig) {
+        let saved = match &self.path {
+            Some(path) => config
+                .save_changes(&self.config, path)
+                .map_err(|e| e.to_string()),
+            None => Err("there is no home directory".into()),
+        };
+        match saved {
+            Ok(()) => self.ui.note("Settings saved"),
+            Err(e) => self
+                .ui
+                .fail(format!("Settings are in use but not saved: {e}")),
+        }
+        self.config = config;
+    }
+}
+
+/// Read a `.hexannotation` package into the overlay, where the user can see and add to it.
+fn import(ui: &OverlayController, displays: &[DisplayRect], package: &Path) {
+    let bundle = match AnnotationBundle::read(package) {
+        Ok(bundle) => bundle,
+        Err(e) => return ui.fail(format!("Cannot open {}: {e}", package.display())),
+    };
+    let Some(display) = displays.iter().find(|d| d.focused).or(displays.first()) else {
+        return;
+    };
+    ui.dispatch(UiMsg::Imported {
+        display: display.name.clone(),
+        text: bundle.transcript().unwrap_or_default().to_owned(),
+        strokes: bundle.annotation.strokes,
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Open,
+    Pen,
+    Talk,
+    Stop,
+    /// Bare Escape, taken from other apps only while the agent works.
+    Escape,
+}
+
+fn bind_hotkeys(ui: &OverlayController, config: &HotkeyConfig) -> Option<Hotkeys<Key>> {
+    let keys = [
+        (Key::Open, &config.open, "Open or fold Kite"),
+        (Key::Pen, &config.pen, "Draw for Kite"),
+        (Key::Talk, &config.talk, "Speak to Kite (hold)"),
+        (Key::Stop, &config.stop, "Stop Kite"),
+    ];
+    let chords = keys.map(|(key, chord, _)| (key, chord.clone()));
+    let on_event = {
+        let ui = ui.clone();
+        move |key, event| hotkey(&ui, &chords, key, event)
+    };
+    let hotkeys = match Hotkeys::connect(on_event) {
+        Ok(hotkeys) => hotkeys,
+        Err(e) => {
+            ui.fail(format!("No global hotkeys, use the buttons: {e}"));
+            return None;
+        }
+    };
+    for (key, chord, description) in keys {
+        match chord.parse() {
+            Ok(chord) => hotkeys.bind(key, chord, description),
+            Err(e) => ui.fail(format!("Hotkey {e}")),
+        }
+    }
+    Some(hotkeys)
+}
+
+fn hotkey(ui: &OverlayController, chords: &[(Key, String)], key: Key, event: HotkeyEvent) {
+    match (key, event) {
+        (Key::Open, HotkeyEvent::Pressed) => ui.toggle(),
+        (Key::Pen, HotkeyEvent::Pressed) => {
+            ui.dispatch(UiMsg::SetForm(HudForm::Bar));
+            ui.dispatch(UiMsg::TogglePen);
+        }
+        (Key::Talk, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::HoldVoice(true)),
+        (Key::Talk, HotkeyEvent::Released) => ui.dispatch(UiMsg::HoldVoice(false)),
+        (Key::Stop, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Stop),
+        (Key::Escape, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Escape),
+        // Expected where the compositor keeps plain keys to itself. The chord still works.
+        (Key::Escape, HotkeyEvent::Refused(_)) => {}
+        (key, HotkeyEvent::Refused(why)) => {
+            let chord = chords.iter().find(|(k, _)| *k == key);
+            let chord = chord.map_or("", |(_, chord)| chord);
+            let why = if why.is_empty() {
+                "it may be taken".into()
+            } else {
+                why
+            };
+            ui.fail(format!("Hotkey {chord} was refused: {why}"));
+        }
+        (_, HotkeyEvent::Bound | HotkeyEvent::Released) => {}
+    }
+}
+
+/// One run of the agent, on a thread of its own because platform backends cannot move
+/// between threads.
+struct Run {
+    ui: OverlayController,
+    hotkeys: Arc<Option<Hotkeys<Key>>>,
+    config: BrainConfig,
+    stop: StopSwitch,
+    display: Option<String>,
+    fake: bool,
+}
+
+/// Puts the overlay back to idle however the run ends, a panic included.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(hotkeys) = self.hotkeys.as_ref() {
+            hotkeys.unbind(Key::Escape);
+        }
+        if thread::panicking() {
+            self.ui.fail("Kite's agent crashed");
+        }
+        self.ui.end_run();
+    }
+}
+
+impl Run {
+    fn perform(self, request: AgentRequest) {
+        if let Some(hotkeys) = self.hotkeys.as_ref() {
+            hotkeys.bind(Key::Escape, Chord::ESCAPE, "Stop Kite");
+        }
+        if let Err(e) = self.agent(request) {
+            self.ui.fail(e.to_string());
+        }
+    }
+
+    fn agent(&self, request: AgentRequest) -> Result<(), Box<dyn Error>> {
+        let mut platform = platform(self.fake);
+        if !self.fake {
+            // Moving the mouse takes over from Drive. The other modes leave it to the user.
+            platform.stop = kite_platform::arm_stop(TakeoverPolicy::DoubleEscape);
+            if request.mode == RunMode::Drive {
+                self.ui.note("Starting. Let go of the mouse and keyboard");
+                platform.stop = self.hands_off(platform.stop);
+            }
+        }
+        let provider = provider(&self.config, request.mode, self.fake);
+        self.run_on(platform, provider, request)
+    }
+
+    fn run_on(
+        &self,
+        mut platform: Platform,
+        provider: Box<dyn LlmProvider>,
+        mut request: AgentRequest,
+    ) -> Result<(), Box<dyn Error>> {
+        platform.stop = self.stop.guard(platform.stop);
+        platform.capture = Box::new(WithoutKite {
+            screen: platform.capture,
+            ui: self.ui.clone(),
+        });
+        if request.mode == RunMode::Background {
+            request.bound_app = Some(bind_app(&mut platform)?);
+        }
+        let gate = gate(request.mode, request.bound_app)?;
+        // The user is here to see the countdown and cancel it.
+        let config = BrainConfig {
+            headless_deny_confirm: false,
+            ..self.config.clone()
+        };
+        let mut session = Session::new(platform, gate).on_display(self.display.clone());
+        let report = |event: RunEvent| {
+            if let RunEvent::Observed(snapshot) = &event {
+                self.ui.see(snapshot.clone());
+            }
+            self.ui.apply_run_event(&event);
+        };
+        // The runner reports its own errors as events.
+        let _ = AgentRunner::new(provider, config).run(&mut session, request, report);
+        Ok(())
+    }
+
+    /// Wait for the user's hands to leave the mouse, then arm it as a kill switch. If a stop
+    /// came first, the old switches stay: they have fired and keep the run stopped.
+    fn hands_off(&self, before: Box<dyn StopMonitor>) -> Box<dyn StopMonitor> {
+        let mut before = self.stop.guard(before);
+        let end = Instant::now() + HANDS_OFF;
+        while Instant::now() < end {
+            if before.poll().is_some() {
+                return before;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        // Armed before the last look at the old ones, so no request falls in between.
+        let after = kite_platform::arm_stop(TakeoverPolicy::AnyInput);
+        if before.poll().is_some() {
+            return before;
+        }
+        after
+    }
+}
+
+/// The app in front, which Background mode works in from then on.
+fn bind_app(platform: &mut Platform) -> Result<ProcessRef, String> {
+    let window = platform.capture.window(WindowQuery::Focused);
+    match window.map_err(|e| e.to_string())? {
+        Some(window) if window.process.pid != std::process::id() => Ok(window.process),
+        _ => Err("Background mode works in the app in front. Focus one first".into()),
+    }
+}
+
+/// Screen capture with Kite's own overlay taken off the screen first. Marks and ink would
+/// hide what the model has to see; the user's ink reaches it separately.
+struct WithoutKite {
+    screen: Box<dyn ScreenCapture>,
+    ui: OverlayController,
+}
+
+impl ScreenCapture for WithoutKite {
+    fn displays(&mut self) -> OsResult<Vec<DisplayRect>> {
+        self.screen.displays()
+    }
+
+    fn capture(&mut self, display: &DisplayRect) -> OsResult<Frame> {
+        let _cleared = self.ui.clear().map_err(PlatformError::Unavailable)?;
+        self.screen.capture(display)
+    }
+
+    fn window(&mut self, query: WindowQuery) -> OsResult<Option<WindowIdentity>> {
+        self.screen.window(query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kite_brain::provider::ScriptedFakeProvider;
+    use kite_core::action::{AgentAction, Target};
+    use kite_core::fakes::{self, DELETE, FakeInputInjector, FakeScreenCapture, SAVE};
+    use kite_core::safety::COUNTDOWN_SECS;
+
+    struct Rig {
+        ui: OverlayController,
+        run: Run,
+        input: FakeInputInjector,
+        platform: Platform,
+        memory: tempfile::TempDir,
+        // Nothing shows it, but the overlay's handles need it alive.
+        _app: OverlayApp,
+    }
+
+    /// A run whose intents are served by the real application loop, on the fake desktop.
+    fn rig() -> Rig {
+        let memory = tempfile::tempdir().unwrap();
+        let config = BrainConfig {
+            memory_dir: memory.path().into(),
+            ..BrainConfig::default()
+        };
+        let (app, ui, intents) = OverlayApp::new(&config, fakes::displays());
+        let mut kite = Kite {
+            ui: ui.clone(),
+            hotkeys: Arc::new(None),
+            config,
+            path: None,
+            displays: fakes::displays(),
+            fake: true,
+            stop: StopSwitch::default(),
+        };
+        // Before the run exists: this must not reach it.
+        kite.stop.stop();
+        ui.dispatch(UiMsg::CancelCountdown);
+        let run = kite.begin(None);
+        thread::spawn(move || kite.serve(intents));
+        let input = FakeInputInjector::default();
+        let mut platform = fakes::platform();
+        platform.input = Box::new(input.clone());
+        Rig {
+            ui,
+            run,
+            input,
+            platform,
+            memory,
+            _app: app,
+        }
+    }
+
+    impl Rig {
+        /// Click `id` in Drive, then return how many inputs were injected.
+        fn click(self, id: &str) -> usize {
+            let turn = vec![
+                AgentAction::Click {
+                    target: Target::AxId(id.into()),
+                    button: Default::default(),
+                    count: 1,
+                },
+                AgentAction::Done {
+                    summary: "clicked".into(),
+                },
+            ];
+            let provider = Box::new(ScriptedFakeProvider::new(vec![turn]));
+            let request = AgentRequest {
+                text: "go".into(),
+                strokes: Vec::new(),
+                mode: RunMode::Drive,
+                bound_app: None,
+            };
+            self.run.run_on(self.platform, provider, request).unwrap();
+            drop((self.run, self.memory));
+            assert!(self.ui.read(|ui| !ui.hud.running && !ui.capturing));
+            self.input.0.borrow().len()
+        }
+    }
+
+    fn status(ui: &OverlayController) -> String {
+        ui.read(|ui| ui.hud.status.text.clone())
+    }
+
+    #[test]
+    fn a_countdown_nobody_cancels_runs_the_action() {
+        let rig = rig();
+        let ui = rig.ui.clone();
+        assert_eq!(rig.click(DELETE), 1);
+        assert_eq!(status(&ui), "clicked");
+    }
+
+    #[test]
+    fn cancelling_a_countdown_injects_nothing() {
+        for msg in [UiMsg::CancelCountdown, UiMsg::Stop, UiMsg::Escape] {
+            let rig = rig();
+            let ui = rig.ui.clone();
+            let user = thread::spawn({
+                let ui = ui.clone();
+                move || {
+                    while ui.read(|ui| ui.hud.countdown.is_none()) {
+                        sleep(Duration::from_millis(5));
+                    }
+                    ui.dispatch(msg);
+                    Instant::now()
+                }
+            });
+            assert_eq!(rig.click(DELETE), 0);
+            let pressed = user.join().unwrap();
+            assert!(pressed.elapsed() < Duration::from_secs(1));
+            assert_eq!(status(&ui), "Stopped by you");
+        }
+    }
+
+    /// Presses Cancel during the final look at the screen, once the countdown is over.
+    struct CancelLate {
+        screen: FakeScreenCapture,
+        ui: OverlayController,
+        stop: StopSwitch,
+        since: Option<Instant>,
+    }
+
+    impl ScreenCapture for CancelLate {
+        fn displays(&mut self) -> OsResult<Vec<DisplayRect>> {
+            self.screen.displays()
+        }
+        fn window(&mut self, query: WindowQuery) -> OsResult<Option<WindowIdentity>> {
+            self.screen.window(query)
+        }
+        fn capture(&mut self, display: &DisplayRect) -> OsResult<Frame> {
+            if self.ui.read(|ui| ui.hud.countdown.is_some()) {
+                let since = self.since.expect("an earlier capture");
+                assert!(since.elapsed() >= Duration::from_secs(COUNTDOWN_SECS));
+                self.ui.dispatch(UiMsg::CancelCountdown);
+                let mut stop = self.stop.guard(fakes::platform().stop);
+                while stop.poll().is_none() {
+                    sleep(Duration::from_millis(1));
+                }
+            } else {
+                self.since = Some(Instant::now());
+            }
+            self.screen.capture(display)
+        }
+    }
+
+    #[test]
+    fn cancelling_at_the_last_moment_injects_nothing() {
+        let mut rig = rig();
+        rig.platform.capture = Box::new(CancelLate {
+            screen: FakeScreenCapture::default(),
+            ui: rig.ui.clone(),
+            stop: rig.run.stop.clone(),
+            since: None,
+        });
+        let ui = rig.ui.clone();
+        assert_eq!(rig.click(DELETE), 0);
+        assert_eq!(status(&ui), "Stopped by you");
+    }
+
+    #[test]
+    fn a_cancel_without_a_run_does_not_reach_the_next_one() {
+        // `rig` cancels before the run begins.
+        assert_eq!(rig().click(SAVE), 1);
+    }
+
+    /// Fails every capture, after checking that Kite is off the screen for it.
+    struct Failing(OverlayController);
+
+    impl ScreenCapture for Failing {
+        fn displays(&mut self) -> OsResult<Vec<DisplayRect>> {
+            Ok(fakes::displays())
+        }
+        fn window(&mut self, _: WindowQuery) -> OsResult<Option<WindowIdentity>> {
+            Ok(Some(fakes::window()))
+        }
+        fn capture(&mut self, _: &DisplayRect) -> OsResult<Frame> {
+            assert!(self.0.read(|ui| ui.capturing));
+            Err(PlatformError::Timeout("grim".into()))
+        }
+    }
+
+    #[test]
+    fn the_overlay_comes_back_after_a_failed_capture() {
+        let mut rig = rig();
+        rig.platform.capture = Box::new(Failing(rig.ui.clone()));
+        let ui = rig.ui.clone();
+        // `click` checks that nothing is left hidden.
+        assert_eq!(rig.click(SAVE), 0);
+        assert_eq!(status(&ui), "grim timed out");
+    }
+
+    #[test]
+    fn an_annotation_opens_as_ink_and_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("note.hexannotation");
+        let displays = fakes::displays();
+        let stroke = kite_core::annotation::Stroke {
+            t0: 0,
+            t1: 9,
+            fw: 1920,
+            fh: 1080,
+            pts: vec![1000, 2000, 0, 5000, 6000, 9],
+            extra: Default::default(),
+        };
+        AnnotationBundle::new("id", 0, 9, &displays[1], "click save", vec![stroke.clone()])
+            .write(&package)
+            .unwrap();
+        let (_app, ui, _intents) = OverlayApp::new(&BrainConfig::default(), displays.clone());
+        import(&ui, &displays, &package);
+        ui.read(|ui| {
+            assert_eq!(ui.scene.strokes, [stroke]);
+            assert_eq!(ui.scene.ink_display.as_deref(), Some("DP-1"));
+            assert_eq!(ui.hud.prompt, "click save");
+        });
+        import(&ui, &displays, dir.path());
+        assert!(status(&ui).starts_with("Cannot open"));
+    }
+}

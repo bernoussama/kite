@@ -31,6 +31,7 @@ pub struct Session {
     pub platform: Platform,
     gate: SafetyGate,
     grids: HashMap<String, TileGrid>,
+    display: Option<String>,
 }
 
 impl Session {
@@ -39,7 +40,15 @@ impl Session {
             platform,
             gate,
             grids: HashMap::new(),
+            display: None,
         }
+    }
+
+    /// Capture this display instead of the target window's, such as the one the user drew
+    /// on. Ignored while no display has that name.
+    pub fn on_display(mut self, name: Option<String>) -> Self {
+        self.display = name;
+        self
     }
 
     /// Capture the display holding the target window, together with its tree. Retries
@@ -52,7 +61,7 @@ impl Session {
         for _ in 0..OBSERVE_ATTEMPTS {
             let displays = self.platform.capture.displays()?;
             let window = self.platform.capture.window(query)?;
-            let display = pick_display(&displays, window.as_ref())
+            let display = pick_display(&displays, self.display.as_deref(), window.as_ref())
                 .ok_or_else(|| PlatformError::Unavailable("no display is connected".into()))?
                 .clone();
             // Tree first: its password bounds black out the frame, so it must not be
@@ -167,10 +176,14 @@ impl Session {
 
 fn pick_display<'a>(
     displays: &'a [DisplayRect],
+    wanted: Option<&str>,
     window: Option<&WindowIdentity>,
 ) -> Option<&'a DisplayRect> {
-    window
-        .and_then(|w| displays.iter().find(|d| d.rect.contains(w.bounds.center())))
+    wanted
+        .and_then(|name| displays.iter().find(|d| d.name == name))
+        .or_else(|| {
+            window.and_then(|w| displays.iter().find(|d| d.rect.contains(w.bounds.center())))
+        })
         .or_else(|| displays.iter().find(|d| d.focused))
         .or_else(|| displays.first())
 }

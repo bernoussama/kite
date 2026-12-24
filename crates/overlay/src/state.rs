@@ -5,9 +5,10 @@ use kite_brain::runner::{AgentRequest, RunEvent};
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
-use kite_core::safety::locate;
+use kite_core::safety::{Refusal, locate};
 use kite_core::screen_graph::ScreenSnapshot;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::draft::SettingsDraft;
@@ -36,6 +37,15 @@ pub struct LogEntry {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Voice {
+    #[default]
+    Off,
+    Listening,
+    /// Recording is over and its words are on their way.
+    Transcribing,
+}
+
 /// A destructive action waiting out its countdown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CountdownBanner {
@@ -54,7 +64,8 @@ pub struct HudState {
     pub mode: RunMode,
     pub prompt: String,
     pub pen_active: bool,
-    pub voice_active: bool,
+    pub voice: Voice,
+    /// From Run until the application reports the end with [`UiState::end_run`].
     pub running: bool,
     pub status: LogEntry,
     pub log_open: bool,
@@ -69,7 +80,7 @@ impl Default for HudState {
             mode: RunMode::Guide,
             prompt: String::new(),
             pen_active: false,
-            voice_active: false,
+            voice: Voice::Off,
             running: false,
             status: LogEntry {
                 tone: Tone::Normal,
@@ -101,6 +112,10 @@ pub struct UiState {
     pub scene: OverlayScene,
     pub settings: SettingsDraft,
     pub settings_open: bool,
+    /// Everything is drawn fully transparent, so a screenshot does not contain Kite.
+    pub capturing: bool,
+    /// Run as soon as the words being spoken arrive.
+    submit_when_heard: bool,
     countdowns: u64,
 }
 
@@ -112,15 +127,28 @@ pub enum UiMsg {
     SetPrompt(String),
     ToggleLog,
     ToggleVoice,
+    /// Push-to-talk: listen while held.
+    HoldVoice(bool),
     /// Recognised speech, appended to the prompt; listening is over.
     Transcript(String),
+    /// Listening is over without any words, and why.
+    VoiceFailed(String),
     TogglePen,
     StrokeDrawn {
         display: String,
         stroke: Stroke,
     },
     UndoStroke,
+    /// Remove the user's ink and the agent's marks.
     ClearInk,
+    /// Load a `.hexannotation` package.
+    Import(PathBuf),
+    /// A package's ink and words. `display` is where the ink goes when there is none yet.
+    Imported {
+        display: String,
+        strokes: Vec<Stroke>,
+        text: String,
+    },
     Submit,
     Stop,
     Escape,
@@ -131,6 +159,7 @@ pub enum UiMsg {
     RunNow,
     OpenSettings,
     CloseSettings,
+    Quit,
     SaveSettings(Box<SettingsDraft>),
 }
 
@@ -147,9 +176,12 @@ pub enum UserIntent {
     /// Start or stop listening.
     Voice(bool),
     CancelCountdown,
+    /// Read a `.hexannotation` package and answer with [`UiMsg::Imported`].
+    Import(PathBuf),
     /// The user approved early. `SafetyGate::confirm` still refuses before its deadline.
     ApproveCountdown,
     SaveSettings(kite_brain::config::BrainConfig),
+    Quit,
 }
 
 impl UiState {
@@ -159,6 +191,8 @@ impl UiState {
             scene: OverlayScene::default(),
             settings,
             settings_open: false,
+            capturing: false,
+            submit_when_heard: false,
             countdowns: 0,
         }
     }
@@ -182,16 +216,20 @@ impl UiState {
             UiMsg::SetMode(mode) => hud.mode = mode,
             UiMsg::SetPrompt(prompt) => hud.prompt = prompt,
             UiMsg::ToggleLog => hud.log_open = !hud.log_open,
-            UiMsg::ToggleVoice => {
-                hud.voice_active = !hud.voice_active;
-                return Some(UserIntent::Voice(hud.voice_active));
-            }
+            UiMsg::ToggleVoice => return self.listen(self.hud.voice == Voice::Off),
+            UiMsg::HoldVoice(held) => return self.listen(held),
             UiMsg::Transcript(words) => {
-                hud.voice_active = false;
-                if !hud.prompt.is_empty() && !hud.prompt.ends_with(' ') {
-                    hud.prompt.push(' ');
+                hud.voice = Voice::Off;
+                hud.add_words(&words);
+                self.set_status(Tone::Normal, "");
+                if std::mem::take(&mut self.submit_when_heard) {
+                    return self.submit();
                 }
-                hud.prompt.push_str(words.trim());
+            }
+            UiMsg::VoiceFailed(why) => {
+                hud.voice = Voice::Off;
+                self.submit_when_heard = false;
+                self.set_status(Tone::Error, why);
             }
             UiMsg::TogglePen => hud.pen_active = !hud.pen_active && !hud.running,
             UiMsg::StrokeDrawn { display, stroke } => self.add_stroke(display, stroke),
@@ -201,30 +239,42 @@ impl UiState {
                     self.scene.ink_display = None;
                 }
             }
-            UiMsg::ClearInk => self.scene.clear_ink(),
-            UiMsg::Submit => return self.submit(),
-            UiMsg::Stop => return hud.running.then_some(UserIntent::Stop),
-            UiMsg::Escape => {
-                if hud.countdown.take().is_some() {
-                    return Some(UserIntent::CancelCountdown);
-                }
-                hud.pen_active = false;
+            UiMsg::ClearInk => {
+                self.scene.clear_ink();
+                self.scene.annotations.clear();
             }
+            UiMsg::Import(package) => return Some(UserIntent::Import(package)),
+            UiMsg::Imported { .. } if hud.running => {}
+            UiMsg::Imported {
+                display,
+                strokes,
+                text,
+            } => {
+                hud.add_words(&text);
+                if !strokes.is_empty() {
+                    self.scene.ink_display.get_or_insert(display);
+                    self.scene.strokes.extend(strokes);
+                }
+            }
+            UiMsg::Submit => return self.submit(),
+            UiMsg::Stop | UiMsg::CancelCountdown => return self.stop(),
+            UiMsg::Escape if hud.running => return self.stop(),
+            UiMsg::Escape if hud.pen_active => hud.pen_active = false,
+            UiMsg::Escape => self.scene.annotations.clear(),
             UiMsg::CountdownTick { secs_left } => {
                 if let Some(banner) = &mut hud.countdown {
                     banner.secs_left = secs_left;
                 }
-            }
-            UiMsg::CancelCountdown => {
-                return hud.countdown.take().map(|_| UserIntent::CancelCountdown);
             }
             UiMsg::RunNow => {
                 let banner = hud.countdown.as_mut().filter(|b| !b.approved)?;
                 banner.approved = true;
                 return Some(UserIntent::ApproveCountdown);
             }
-            UiMsg::OpenSettings => self.settings_open = true,
+            // An ordinary window, so unlike the overlay it would be in the agent's screenshots.
+            UiMsg::OpenSettings => self.settings_open = !hud.running,
             UiMsg::CloseSettings => self.settings_open = false,
+            UiMsg::Quit => return Some(UserIntent::Quit),
             UiMsg::SaveSettings(draft) => {
                 let config = draft.to_config().ok()?;
                 self.settings = *draft;
@@ -232,6 +282,33 @@ impl UiState {
             }
         }
         None
+    }
+
+    /// Stop the run, or the countdown it is waiting on. A Cancel that arrives just after its
+    /// countdown ended still stops the run; without a run there is nothing to stop.
+    fn stop(&mut self) -> Option<UserIntent> {
+        if !self.hud.running {
+            return None;
+        }
+        self.set_status(Tone::Normal, "Stopping");
+        Some(match self.hud.countdown.take() {
+            Some(_) => UserIntent::CancelCountdown,
+            None => UserIntent::Stop,
+        })
+    }
+
+    fn listen(&mut self, on: bool) -> Option<UserIntent> {
+        let (from, to, status) = if on {
+            (Voice::Off, Voice::Listening, "Listening")
+        } else {
+            (Voice::Listening, Voice::Transcribing, "Transcribing")
+        };
+        if self.hud.voice != from {
+            return None;
+        }
+        self.hud.voice = to;
+        self.set_status(Tone::Normal, status);
+        Some(UserIntent::Voice(on))
     }
 
     fn add_stroke(&mut self, display: String, stroke: Stroke) {
@@ -251,7 +328,15 @@ impl UiState {
     }
 
     fn submit(&mut self) -> Option<UserIntent> {
+        if self.hud.voice != Voice::Off && !self.hud.running {
+            self.submit_when_heard = true;
+            return self.listen(false);
+        }
         let text = self.hud.prompt.trim().to_owned();
+        if self.settings_open {
+            self.set_status(Tone::Error, "Close Settings first");
+            return None;
+        }
         if self.hud.running || (text.is_empty() && self.scene.strokes.is_empty()) {
             return None;
         }
@@ -277,9 +362,11 @@ impl UiState {
     pub fn apply_run_event(&mut self, event: &RunEvent) {
         // The runner is blocked while a countdown runs, so any later event ends it.
         self.hud.countdown = None;
-        self.hud.running = !matches!(event, RunEvent::Done(_) | RunEvent::Error(_));
+        self.hud.running = true;
         match event {
             RunEvent::Observing => self.set_status(Tone::Normal, "Looking at the screen"),
+            // `OverlayController::see` takes the snapshot.
+            RunEvent::Observed(_) => {}
             RunEvent::Thinking => self.set_status(Tone::Normal, "Thinking"),
             RunEvent::ActionPlanned(action) => {
                 if let Some(target) = pointer_target(action, false) {
@@ -306,22 +393,33 @@ impl UiState {
                 });
                 self.set_status(Tone::Normal, "Counting down");
             }
+            RunEvent::Refused(Refusal::Stopped(channel)) => {
+                let text = format!("Stopped by {channel}");
+                self.log(Tone::Normal, text.clone());
+                self.set_status(Tone::Normal, text);
+            }
             RunEvent::Refused(refusal) => {
                 let text = format!("Refused: {refusal}");
                 self.log(Tone::Error, text.clone());
                 self.set_status(Tone::Error, text);
             }
             RunEvent::Done(summary) => {
-                self.scene.cursor = None;
                 self.log(Tone::Normal, summary.clone());
                 self.set_status(Tone::Normal, summary.clone());
             }
             RunEvent::Error(error) => {
-                self.scene.cursor = None;
                 self.log(Tone::Error, error.clone());
                 self.set_status(Tone::Error, error.clone());
             }
         }
+    }
+
+    /// The run is over, however it ended. No event says so: a model's bad output is an
+    /// `Error` in the middle of a run, and a stopped run has no `Done`.
+    pub fn end_run(&mut self) {
+        self.hud.running = false;
+        self.hud.countdown = None;
+        self.scene.cursor = None;
     }
 
     pub fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
@@ -339,6 +437,16 @@ impl UiState {
             tone,
             text: text.into(),
         });
+    }
+}
+
+impl HudState {
+    fn add_words(&mut self, words: &str) {
+        let words = words.trim();
+        if !self.prompt.is_empty() && !self.prompt.ends_with(' ') && !words.is_empty() {
+            self.prompt.push(' ');
+        }
+        self.prompt.push_str(words);
     }
 }
 
@@ -699,11 +807,81 @@ mod tests {
         assert_eq!(ui.hud.log.back().unwrap().tone, Tone::Error);
 
         ui.apply_run_event(&RunEvent::Done("Saved".into()));
-        assert!(!ui.hud.running && ui.scene.cursor.is_none());
         assert_eq!(ui.hud.status.text, "Saved");
         ui.apply_run_event(&RunEvent::Error("No model".into()));
-        assert!(!ui.hud.running);
+        assert!(ui.hud.running, "Stop must work until the run is over");
         assert_eq!(ui.hud.status.tone, Tone::Error);
+        ui.end_run();
+        assert!(!ui.hud.running && ui.scene.cursor.is_none());
+    }
+
+    #[test]
+    fn cancel_and_escape_stop_a_run_and_nothing_else() {
+        let countdown = RunEvent::CountdownStarted {
+            secs: 5,
+            reason: "Delete".into(),
+        };
+        for msg in [UiMsg::CancelCountdown, UiMsg::Escape, UiMsg::Stop] {
+            let mut ui = ui();
+            assert_eq!(ui.update(msg.clone()), None, "nothing is running");
+            ui.apply_run_event(&countdown);
+            assert_eq!(ui.update(msg.clone()), Some(UserIntent::CancelCountdown));
+            // Too late for the banner, not too late to stop.
+            assert_eq!(ui.update(msg.clone()), Some(UserIntent::Stop));
+            ui.end_run();
+            assert_eq!(ui.update(msg), None);
+        }
+    }
+
+    #[test]
+    fn a_run_submitted_while_speaking_waits_for_the_words() {
+        let mut ui = ui();
+        assert_eq!(
+            ui.update(UiMsg::HoldVoice(true)),
+            Some(UserIntent::Voice(true))
+        );
+        assert_eq!(ui.update(UiMsg::HoldVoice(true)), None);
+        assert_eq!(ui.update(UiMsg::Submit), Some(UserIntent::Voice(false)));
+        assert_eq!(ui.update(UiMsg::HoldVoice(false)), None, "already released");
+        let Some(UserIntent::Run { request, .. }) =
+            ui.update(UiMsg::Transcript(" click save ".into()))
+        else {
+            panic!("the words start the run");
+        };
+        assert_eq!(request.text, "click save");
+
+        ui.end_run();
+        ui.update(UiMsg::ToggleVoice);
+        ui.update(UiMsg::Submit);
+        ui.update(UiMsg::VoiceFailed("No microphone".into()));
+        assert_eq!(ui.update(UiMsg::Transcript("late".into())), None);
+    }
+
+    #[test]
+    fn settings_and_runs_exclude_each_other() {
+        let mut ui = ui();
+        ui.update(UiMsg::SetPrompt("go".into()));
+        ui.update(UiMsg::OpenSettings);
+        assert_eq!(ui.update(UiMsg::Submit), None);
+        ui.update(UiMsg::CloseSettings);
+        assert!(ui.update(UiMsg::Submit).is_some());
+        ui.update(UiMsg::OpenSettings);
+        assert!(!ui.settings_open);
+    }
+
+    #[test]
+    fn imported_ink_joins_what_is_already_drawn() {
+        let mut ui = ui();
+        ui.update(UiMsg::TogglePen);
+        ui.update(drawn_on("DP-1"));
+        ui.update(UiMsg::Imported {
+            display: "eDP-1".into(),
+            strokes: vec![stroke()],
+            text: "click save".into(),
+        });
+        assert_eq!(ui.scene.strokes.len(), 2);
+        assert_eq!(ui.scene.ink_display.as_deref(), Some("DP-1"));
+        assert_eq!(ui.hud.prompt, "click save");
     }
 
     #[test]

@@ -134,3 +134,14 @@ fn dry_run_has_no_side_effects_and_never_exposes_the_password() {
     }
     assert!(rig.input.0.borrow().is_empty() && rig.ax.0.borrow().performed.is_empty());
 }
+
+#[test]
+fn a_chosen_display_is_captured_while_it_is_connected() {
+    let shown = |name: &str| {
+        let mut session =
+            Session::new(platform(), SafetyGate::guide()).on_display(Some(name.into()));
+        session.observe().unwrap().display.name
+    };
+    assert_eq!(shown("eDP-1"), "eDP-1");
+    assert_eq!(shown("unplugged"), "DP-1", "the window's own");
+}

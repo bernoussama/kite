@@ -555,3 +555,28 @@ fn malformed_model_output_is_fed_back_and_recovered() {
     );
     assert_eq!(last_timing(&rig).outcome, "done");
 }
+
+#[test]
+fn a_stop_while_the_model_answers_ends_the_run_there() {
+    // Once with an action still to come, once with an answer that contains none.
+    for turn in [vec![click(SAVE)], vec![]] {
+        let mut rig = Rig::new(SafetyGate::drive());
+        let provider = ScriptedFakeProvider::new(vec![turn, vec![done("too late")]]);
+        let stop = rig.stop.clone();
+        let mut runner = AgentRunner::new(Box::new(provider.clone()), rig.config());
+        let summary = runner
+            .run(
+                &mut rig.session,
+                request("save", RunMode::Drive),
+                move |event| {
+                    if event == RunEvent::Thinking {
+                        stop.0.borrow_mut().fired = Some(StopChannel::User);
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(summary.outcome, RunOutcome::Stopped(StopChannel::User));
+        assert_eq!(provider.request_count(), 1, "nothing more is sent out");
+        assert!(rig.input.0.borrow().is_empty());
+    }
+}

@@ -58,6 +58,23 @@ impl StopMonitor for Unsupported {
 }
 
 #[cfg(not(target_os = "linux"))]
+pub fn arm_stop(_: crate::TakeoverPolicy) -> Box<dyn StopMonitor> {
+    Box::new(Unsupported(std::env::consts::OS))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct Hotkeys<K>(std::marker::PhantomData<K>);
+
+#[cfg(not(target_os = "linux"))]
+impl<K> Hotkeys<K> {
+    pub fn connect(_: impl FnMut(K, crate::hotkeys::HotkeyEvent) + Send + 'static) -> Result<Self> {
+        Unsupported(std::env::consts::OS).err("global hotkeys")
+    }
+    pub fn bind(&self, _: K, _: crate::hotkeys::Chord, _: &str) {}
+    pub fn unbind(&self, _: K) {}
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn platform(os: &'static str) -> Platform {
     let missing = |name: &str| Check {
         name: name.into(),

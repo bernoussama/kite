@@ -1021,6 +1021,7 @@ dependencies = [
  "clap",
  "kite-brain",
  "kite-core",
+ "kite-overlay",
  "kite-platform",
  "serde_json",
  "tempfile",
@@ -1041,6 +1042,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "toml",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -1068,6 +1070,7 @@ name = "kite-platform"
 version = "0.1.0"
 dependencies = [
  "async-io",
+ "bitflags",
  "futures-util",
  "kite-core",
  "rustix",
@@ -1079,6 +1082,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "wayland-scanner",
  "zbus",
 ]
 

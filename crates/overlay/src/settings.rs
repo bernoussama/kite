@@ -73,7 +73,12 @@ pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
         .px(24.0)
         .py(14.0)
         .gap(8.0)
-        .justify_end()
+        .items_center()
+        .child(
+            theme::button("quit", "Quit Kite", Weight::Plain, true)
+                .on_press(|s: &mut SettingsView| s.hub.dispatch(UiMsg::Quit)),
+        )
+        .child(el().grow(1.0))
         .child(
             theme::button("cancel", "Cancel", Weight::Plain, true)
                 .on_press(|s: &mut SettingsView| s.close()),

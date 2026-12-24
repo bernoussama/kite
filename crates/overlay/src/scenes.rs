@@ -99,6 +99,7 @@ fn bar(ui: &mut UiState) {
     ] {
         ui.apply_run_event(&event);
     }
+    ui.end_run();
     ui.update(UiMsg::TogglePen);
     draw(ui, vec![[100.0, 100.0], [300.0, 100.0]]);
     ui.update(UiMsg::SetPrompt("Now turn on two-factor sign-in".into()));

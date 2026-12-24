@@ -1,10 +1,13 @@
 //! The floating command bar, its folded orb, and the destructive-action countdown.
 
-use crate::state::{CountdownBanner, HudForm, HudState, Tone, UiMsg};
+use crate::state::{CountdownBanner, HudForm, HudState, Tone, UiMsg, UiState, Voice};
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
 use kite_core::action::RunMode;
-use rune::{Cx, El, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{
+    Cx, El, FileDialogOptions, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    text_input,
+};
 use std::time::Duration;
 
 /// The HUD's fixed transparent surface. Only its panel takes clicks.
@@ -76,7 +79,7 @@ pub fn view(s: &HudView, _: &mut Cx<HudView>) -> El {
     let ui = lock(&s.hub.ui);
     let content = match ui.hud.form {
         HudForm::Orb => orb(),
-        HudForm::Bar => bar(s, &ui.hud, ui.scene.strokes.len()),
+        HudForm::Bar => bar(s, &ui),
     };
     col()
         .w_full()
@@ -84,6 +87,7 @@ pub fn view(s: &HudView, _: &mut Cx<HudView>) -> El {
         .justify_end()
         .items_center()
         .pb(20.0)
+        .layer_opacity(theme::shown(&ui))
         .on_escape(|s: &mut HudView, _| s.send(UiMsg::Escape))
         .child(content)
 }
@@ -107,7 +111,8 @@ fn orb() -> El {
         .on_press(|s: &mut HudView| s.send(UiMsg::SetForm(HudForm::Bar)))
 }
 
-fn bar(s: &HudView, hud: &HudState, strokes: usize) -> El {
+fn bar(s: &HudView, ui: &UiState) -> El {
+    let (hud, strokes, marks) = (&ui.hud, ui.scene.strokes.len(), ui.scene.annotations.len());
     let mut panel = col()
         .key("bar")
         .role("group")
@@ -126,9 +131,9 @@ fn bar(s: &HudView, hud: &HudState, strokes: usize) -> El {
     if let Some(banner) = &hud.countdown {
         panel = panel.child(countdown(banner)).child(rule("countdown-rule"));
     }
-    if hud.pen_active || strokes > 0 {
+    if hud.pen_active || strokes > 0 || (marks > 0 && !hud.running) {
         panel = panel
-            .child(ink_row(hud, strokes).key("ink-row"))
+            .child(ink_row(hud, strokes, marks).key("ink-row"))
             .child(rule("ink-rule"));
     }
     // Keyed, so the prompt keeps its focus when a row above it comes or goes.
@@ -142,11 +147,11 @@ fn rule(key: &'static str) -> El {
 }
 
 fn prompt_row(s: &HudView, hud: &HudState, strokes: usize) -> El {
-    let ready = !s.prompt.text.trim().is_empty() || strokes > 0;
-    let voice = if hud.voice_active {
-        "Stop listening"
-    } else {
-        "Speak"
+    let ready = !s.prompt.text.trim().is_empty() || strokes > 0 || hud.voice != Voice::Off;
+    let voice = match hud.voice {
+        Voice::Off => "Speak",
+        Voice::Listening => "Stop listening",
+        Voice::Transcribing => "Transcribing",
     };
     let action = if hud.running {
         theme::button("stop", "Stop", Weight::Plain, true)
@@ -181,7 +186,8 @@ fn prompt_row(s: &HudView, hud: &HudState, strokes: usize) -> El {
                 .child(field),
         )
         .child(
-            theme::icon_button("voice", voice, &theme::MIC, hud.voice_active)
+            theme::icon_button("voice", voice, &theme::MIC, hud.voice != Voice::Off)
+                .disabled(hud.voice == Voice::Transcribing)
                 .on_press(|s: &mut HudView| s.send(UiMsg::ToggleVoice)),
         )
         .child(
@@ -226,6 +232,8 @@ fn mode_row(hud: &HudState) -> El {
         )
         .child(
             theme::icon_button("settings", "Settings", &theme::GEAR, false)
+                .disabled(hud.running)
+                .opacity(if hud.running { 0.4 } else { 1.0 })
                 .on_press(|s: &mut HudView| s.send(UiMsg::OpenSettings)),
         )
         .child(
@@ -267,11 +275,30 @@ fn steps(hud: &HudState) -> El {
         }))
 }
 
-fn ink_row(hud: &HudState, strokes: usize) -> El {
-    let count = match strokes {
-        0 => "Draw on the screen".to_owned(),
-        1 => "1 mark".to_owned(),
-        n => format!("{n} marks"),
+/// Close the pen first: its canvas would cover the dialog.
+fn open_annotation(s: &mut HudView, tx: &mut Tx) {
+    s.send(UiMsg::TogglePen);
+    let options = FileDialogOptions {
+        title: "Open annotation".into(),
+        ..Default::default()
+    };
+    // A `.hexannotation` package is a folder.
+    tx.open_folder(options, |s: &mut HudView, answer, _| match answer {
+        Ok(Some(package)) => s.send(UiMsg::Import(package)),
+        Ok(None) => {}
+        Err(e) => s
+            .hub
+            .change(|ui| ui.set_status(Tone::Error, format!("Cannot open a folder: {e}"))),
+    });
+}
+
+fn ink_row(hud: &HudState, strokes: usize, marks: usize) -> El {
+    let count = match (strokes, marks) {
+        (0, _) if hud.pen_active => "Draw on the screen".to_owned(),
+        (0, 1) => "1 guide mark".to_owned(),
+        (0, n) => format!("{n} guide marks"),
+        (1, _) => "1 mark".to_owned(),
+        (n, _) => format!("{n} marks"),
     };
     let mut tools = row()
         .w_full()
@@ -279,17 +306,22 @@ fn ink_row(hud: &HudState, strokes: usize) -> El {
         .items_center()
         .child(text(count).font(theme::BODY).color(TEXT).grow(1.0).px(4.0));
     if strokes > 0 {
-        tools = tools
-            .child(
-                theme::icon_button("undo", "Undo last mark", &theme::UNDO, false)
-                    .on_press(|s: &mut HudView| s.send(UiMsg::UndoStroke)),
-            )
-            .child(
-                theme::button("clear-ink", "Clear", Weight::Plain, true)
-                    .on_press(|s: &mut HudView| s.send(UiMsg::ClearInk)),
-            );
+        tools = tools.child(
+            theme::icon_button("undo", "Undo last mark", &theme::UNDO, false)
+                .on_press(|s: &mut HudView| s.send(UiMsg::UndoStroke)),
+        );
+    }
+    if strokes + marks > 0 {
+        tools = tools.child(
+            theme::button("clear-ink", "Clear", Weight::Plain, true)
+                .on_press(|s: &mut HudView| s.send(UiMsg::ClearInk)),
+        );
     }
     if hud.pen_active {
+        tools = tools.child(
+            theme::button("open-annotation", "Open annotation", Weight::Plain, true)
+                .on_press(open_annotation),
+        );
         tools = tools.child(
             theme::button("done-ink", "Done (Esc)", Weight::Plain, true)
                 .on_press(|s: &mut HudView| s.send(UiMsg::TogglePen)),

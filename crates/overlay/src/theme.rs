@@ -1,5 +1,6 @@
 //! Colours, icons and the few controls every surface shares.
 
+use crate::state::UiState;
 use rune::{Color, Cursor, El, Icon, TextStyle, el, icon, row, text};
 
 /// An sRGB colour. Rune's `Color` holds linear light.
@@ -105,6 +106,12 @@ pub static POINTER: Icon = Icon {
     view: 24.0,
     body: r##"<path d="M1.5 1.5l6.5 19 3.6-8.4 8.4-3.6z" fill="currentColor" stroke="#0c0c12" stroke-width="2" stroke-linejoin="round"/>"##,
 };
+
+/// The opacity of a surface's contents: nothing at all while the screen is captured. It stays
+/// mapped and clickable, so focus does not move and Stop keeps working.
+pub fn shown(ui: &UiState) -> f32 {
+    if ui.capturing { 0.0 } else { 1.0 }
+}
 
 fn control(key: &'static str) -> El {
     el().key(key)

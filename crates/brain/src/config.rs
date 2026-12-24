@@ -2,7 +2,10 @@
 //! `~/.config/kite/config.toml` (or `config.json`) with environment overrides.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 const DEFAULT_MAX_TURNS: usize = 20;
 const DEFAULT_MAX_TOKENS: u32 = 1024;
@@ -146,6 +149,31 @@ pub struct BrainConfig {
     pub memory_dir: PathBuf,
     #[serde(default = "default_headless_deny_confirm")]
     pub headless_deny_confirm: bool,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
+}
+
+/// Global hotkeys, written like `Super+Alt+A`. The defaults are free on a stock Omarchy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    /// Open or fold the command bar.
+    pub open: String,
+    pub pen: String,
+    /// Hold to speak.
+    pub talk: String,
+    pub stop: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            open: "Super+Alt+A".into(),
+            pen: "Super+Alt+P".into(),
+            talk: "Super+Alt+V".into(),
+            stop: "Super+Alt+Escape".into(),
+        }
+    }
 }
 
 impl Default for BrainConfig {
@@ -158,6 +186,7 @@ impl Default for BrainConfig {
             image_max_width: default_image_max_width(),
             memory_dir: default_memory_dir(),
             headless_deny_confirm: default_headless_deny_confirm(),
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
@@ -227,6 +256,63 @@ fn config_dir_with(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(home.join(".config").join("kite"))
 }
 
+fn config_path_with(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let dir = config_dir_with(lookup)?;
+    let (toml, json) = (dir.join("config.toml"), dir.join("config.json"));
+    Some(if !toml.exists() && json.is_file() {
+        json
+    } else {
+        toml
+    })
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Copy the settings that differ between two versions into a TOML table, leaving the
+/// others, unknown keys and comments as they are.
+fn merge_toml(file: &mut dyn TableLike, old: &dyn TableLike, new: &dyn TableLike) {
+    for (key, value) in new.iter() {
+        let before = old.get(key);
+        if before.is_some_and(|b| b.to_string() == value.to_string()) {
+            continue;
+        }
+        let nested = (
+            file.get_mut(key).and_then(Item::as_table_like_mut),
+            before.and_then(Item::as_table_like),
+            value.as_table_like(),
+        );
+        if let (Some(file), Some(old), Some(new)) = nested {
+            merge_toml(file, old, new);
+        } else {
+            file.insert(key, value.clone());
+        }
+    }
+    for (key, _) in old.iter().filter(|(key, _)| new.get(key).is_none()) {
+        file.remove(key);
+    }
+}
+
+/// [`merge_toml`] for JSON.
+fn merge_json(file: &mut Map<String, Value>, old: &Map<String, Value>, new: &Map<String, Value>) {
+    for (key, value) in new
+        .iter()
+        .filter(|(key, value)| old.get(*key) != Some(value))
+    {
+        match (file.get_mut(key), old.get(key), value) {
+            (Some(Value::Object(file)), Some(Value::Object(old)), Value::Object(new)) => {
+                merge_json(file, old, new);
+            }
+            _ => {
+                file.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    file.retain(|key, _| new.contains_key(key) || !old.contains_key(key));
+}
+
 fn env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
@@ -239,16 +325,7 @@ impl BrainConfig {
 
     /// Like [`Self::load`], with an injected environment lookup for tests.
     pub fn load_with_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let path = config_dir_with(&lookup).map(|dir| {
-            let toml = dir.join("config.toml");
-            let json = dir.join("config.json");
-            if !toml.exists() && json.is_file() {
-                json
-            } else {
-                toml
-            }
-        });
-        let mut config = match path {
+        let mut config = match config_path_with(&lookup) {
             Some(path) if path.is_file() => Self::from_file(&path)?,
             _ => Self::default(),
         };
@@ -259,14 +336,61 @@ impl BrainConfig {
     /// Read `config.toml` or `config.json`; missing fields keep their defaults.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
+        if is_json(path) {
             Self::from_json(&text)
         } else {
             Self::from_toml(&text)
         }
+    }
+
+    /// The file [`Self::load`] reads, whether or not it exists yet.
+    pub fn path() -> Option<PathBuf> {
+        config_path_with(&env_lookup)
+    }
+
+    /// Write what changed since `before` to `path`. Only those settings are touched, so
+    /// environment overrides are not made permanent and hand-written notes survive.
+    pub fn save_changes(&self, before: &Self, path: &Path) -> Result<(), ConfigError> {
+        let parse = |e: &dyn std::fmt::Display| ConfigError::Parse(e.to_string());
+        // Through a symlink, as dotfile managers use, rather than over it.
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let merged = if is_json(&path) {
+            let object = |config: &Self| match serde_json::to_value(config) {
+                Ok(Value::Object(map)) => Ok(map),
+                Ok(_) => unreachable!("a struct serialises to an object"),
+                Err(e) => Err(parse(&e)),
+            };
+            let mut file = if text.is_empty() {
+                Map::new()
+            } else {
+                serde_json::from_str(&text).map_err(|e| parse(&e))?
+            };
+            merge_json(&mut file, &object(before)?, &object(self)?);
+            serde_json::to_string_pretty(&file).map_err(|e| parse(&e))? + "\n"
+        } else {
+            let document =
+                |config: &Self| toml_edit::ser::to_document(config).map_err(|e| parse(&e));
+            let mut file: DocumentMut = text.parse().map_err(|e| parse(&e))?;
+            let (old, new) = (document(before)?, document(self)?);
+            merge_toml(file.as_table_mut(), old.as_table(), new.as_table());
+            file.to_string()
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut replacement = tempfile::NamedTempFile::new_in(dir)?;
+        replacement.write_all(merged.as_bytes())?;
+        if let Ok(existing) = std::fs::metadata(&path) {
+            replacement
+                .as_file()
+                .set_permissions(existing.permissions())?;
+        }
+        replacement.persist(&path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
@@ -545,6 +669,45 @@ model = "whisper-1"
 
         let json = serde_json::to_string_pretty(&toml_cfg).unwrap();
         assert_eq!(BrainConfig::from_json(&json).unwrap(), toml_cfg);
+    }
+
+    #[test]
+    fn saving_changes_only_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let toml = "# mine\nfuture = 1\nmax_turns = 9 # few\n\n[provider]\ntype = \"openai_compat\"\n\
+                    base_url = \"http://127.0.0.1:1/v1\" # local\nmodel = \"a\"\n";
+        std::fs::write(&path, toml).unwrap();
+        let mut before = BrainConfig::from_file(&path).unwrap();
+        // An environment override, which must not become permanent.
+        before.max_tokens = 7;
+        let mut after = before.clone();
+        after.provider.set_model(Some("b".into()));
+        after.save_changes(&before, &path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, toml.replace("\"a\"", "\"b\""));
+
+        // Another provider leaves nothing of the old one behind.
+        let mut cli = after.clone();
+        cli.provider = ProviderConfig::Cli {
+            tool: CliTool::Codex,
+            model: None,
+        };
+        cli.save_changes(&after, &path).unwrap();
+        let read = BrainConfig::from_file(&path).unwrap();
+        assert_eq!((read.provider, read.max_turns), (cli.provider.clone(), 9));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("base_url") && saved.contains("# mine\nfuture = 1"));
+
+        let json = dir.path().join("new/config.json");
+        cli.save_changes(&after, &json).unwrap();
+        let read = BrainConfig::from_file(&json).unwrap();
+        assert_eq!(read.provider, cli.provider);
+        assert!(
+            !std::fs::read_to_string(&json)
+                .unwrap()
+                .contains("max_turns")
+        );
     }
 
     #[test]

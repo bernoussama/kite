@@ -1,6 +1,7 @@
 //! Kill switches: a stop file, `SIGUSR1`, and the user touching their own devices.
 
 use super::{config_dir, private};
+use crate::TakeoverPolicy;
 use kite_core::os::{Result, StopChannel, StopMonitor};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -30,15 +31,9 @@ fn write_stop_file(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Which physical input counts as taking over. Kite injects through Wayland virtual
-/// devices, which never appear in `/dev/input`, so everything read here is a person
-/// (or `ydotool`, which is why Kite does not use it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TakeoverPolicy {
-    /// Any key or button press, or pointer motion.
-    AnyInput,
-    /// Two presses of Escape within half a second.
-    DoubleEscape,
+/// Kill switches armed from now on, for a run that starts later than its platform.
+pub fn arm_stop(policy: TakeoverPolicy) -> Box<dyn StopMonitor> {
+    Box::new(LinuxStop::arm(policy))
 }
 
 const EVENT_SIZE: usize = 24;
@@ -49,6 +44,8 @@ const SYN_DROPPED: u16 = 3;
 const KEY_ESC: u16 = 1;
 const DOUBLE_TAP: Duration = Duration::from_millis(500);
 
+/// Kite injects through Wayland virtual devices, which never appear in `/dev/input`, so
+/// everything read here is a person (or `ydotool`, which is why Kite does not use it).
 struct Takeover {
     policy: TakeoverPolicy,
     last_escape: Option<Duration>,
@@ -185,6 +182,7 @@ impl LinuxStop {
                     self.devices.len()
                 )
             }
+            StopChannel::User => "Stop or Cancel in the overlay".into(),
         }
     }
 

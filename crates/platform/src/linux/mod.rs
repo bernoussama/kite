@@ -1,6 +1,7 @@
 //! Linux backends: native on Hyprland and wlroots, portal detection elsewhere.
 
 pub mod atspi;
+pub mod hotkeys;
 pub mod hyprland;
 mod keyboard;
 pub mod portal;
@@ -8,13 +9,14 @@ mod private;
 pub mod stop;
 mod wayland;
 
+use crate::TakeoverPolicy;
 use crate::unsupported::Unsupported;
 use crate::{stt, tool};
 use kite_core::os::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub use stop::request_stop;
+pub use stop::{arm_stop, request_stop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -67,7 +69,7 @@ pub fn detect_platform() -> Platform {
         _ => outputs,
     };
     let accessibility = atspi::AtSpi::default();
-    let stop = stop::LinuxStop::arm(stop::TakeoverPolicy::AnyInput);
+    let stop = stop::LinuxStop::arm(TakeoverPolicy::AnyInput);
 
     let check = |name: &str, status, detail: String| Check {
         name: name.into(),
