@@ -65,11 +65,11 @@ flowchart LR
 | Input injection | `crates/platform/src/linux/wayland.rs`, `keyboard.rs` | `zwlr_virtual_pointer_v1`; `zwp_virtual_keyboard_v1` with fixed US keymap, `wtype` fallback |
 | Accessibility | `crates/platform/src/linux/atspi.rs` | AT-SPI tree walk, password/secret flagging, action/value writes |
 | Stop channels | `crates/platform/src/linux/stop.rs`, `private.rs`, `portal.rs` | Stop file (private dir, symlink-safe), `SIGUSR1`, `/dev/input` takeover; portal probe and restore-token storage |
-| Stubs | `crates/platform/src/macos/mod.rs`, `windows/mod.rs` | Compilable trait stubs returning `Unsupported` |
+| Stubs | `crates/platform/src/macos/mod.rs`, `crates/platform/src/windows/mod.rs` | Compilable trait stubs returning `Unsupported` |
 | Overlay state | `crates/overlay/src/{state,draft}.rs` | Rune-free `UiState` reducer for `UiMsg`/`UserIntent` and `RunEvent`, stroke drafts ↔ `Stroke`, editable `SettingsDraft` |
 | Overlay surfaces | `crates/overlay/src/{app,canvas,hud,settings,theme,lib}.rs` | `OverlayApp` owns Rune `OverlaySpec` surfaces; `OverlayController` drives shared state from any thread; canvas/HUD/settings views; shared theme |
 | Headless scenes | `crates/overlay/src/scenes.rs`, `src/bin/kite-overlay-snap.rs`, `tests/snap.rs` | Render five named scenes to PNG/tree with no display server; rejects flags that could open a window |
-| Live test harness | `scripts/live-wayland-test.sh`, `crates/platform/tests/live_wayland.rs`, `fixture.py` | Real GTK fixture inside throwaway headless labwc, never the user's desktop |
+| Live test harness | `scripts/live-wayland-test.sh`, `crates/platform/tests/live_wayland.rs`, `crates/platform/tests/fixture.py` | Real GTK fixture inside throwaway headless labwc, never the user's desktop |
 
 ## Request / data lifecycle
 
@@ -86,82 +86,37 @@ flowchart LR
    summary, images and stroke metadata to the provider; actions stream out via the parser and
    emit `RunEvent::ActionPlanned` as they arrive.
 5. **Act**: each action goes through `Session::step`/`confirm`. `Session` re-observes the
-   screen and `SafetyGate` judges, issuing a `Permit<T>`; DryRun plans; destructive actions return a 5s `Ticket` and wait
-   out `confirm`, re-checking everything. Refusals/staleness feed back into the next turn.
+   screen and `SafetyGate` judges, issuing a `Permit<T>`; DryRun plans; destructive actions
+   return a 5s `Ticket` and wait out `confirm`, re-checking everything. Refusals/staleness
+   feed back into the next turn.
 6. **Show**: the runner hands each snapshot and `RunEvent` to `OverlayController`; `UiState`
    updates every surface through a shared `Hub`. `UserIntent`s come back on a queue that never
    blocks, so Stop and Cancel always get through.
 7. **Finish**: `done` ends with `RunOutcome::Done`; consecutive stalled turns stop after
-   `MAX_CONSECUTIVE_STALLS`; `max_turns` yields `MaxTurns`. Timings append to `history.jsonl`.
+   `MAX_CONSECUTIVE_STALLS` (`RepeatedRefusals`); `max_turns` yields `MaxTurns`. Timings append
+   to `history.jsonl`.
 
 ## Invariants & sharp edges
 
-- **Permits are the safety boundary.** `Permit<T>` is constructible only inside `safety.rs`,
-  is not `Clone`, and backends accept only permits. Never add a public constructor or a
-  backend method taking raw `InputOp`/`AxOp`.
-- **Session is the only action path.** The brain and overlay never call backends directly;
-  every `AgentAction` goes through `Session::step`/`confirm`, including fake providers.
-- **Secret handling is structural, within the focused window's AT-SPI view.** `AxTree::new`
-  is the only constructor; it redacts password roles/attributes and descendants, password text
-  is never requested from AT-SPI, and reported sensitive bounds are blacked out in the frame
-  *before* tile hashing and JPEG composition. **Limit:** `Session::observe` queries AT-SPI
-  for the **focused window only**, while capturing the **entire display**; secrets in other
-  windows on that display, in apps without AT-SPI, or as ordinary text (terminals, `.env`
-  files, editors) remain in the JPEG sent to the configured provider. The overlay's
-  `describe()` logs character counts, never typed text.
-- **Default provider & full-display capture.** Unconfigured `BrainConfig::default()` uses
-  `openai_compat` on local loopback `http://127.0.0.1:11434/v1` (`qwen2.5:7b`, empty
-  `api_key_env`) and local `hex_cli` STT; screen content only leaves the machine once a remote
-  or CLI provider is configured. Capturing the full display, without blacking out what lies
-  outside the focused window, is the owner's decision (see DECISIONS.md).
-- **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash
-  under a target point must match between `seen` and `now`. After a stale refusal the runner
-  aborts the rest of the batch and feeds staleness back before re-observing.
-- **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`);
-  `confirm()` re-runs every check. Headless runs deny confirmation unless `--allow-confirm`.
-  The typed-text buffer joins text across actions (`su` + `do` is judged as `sudo`).
-- **Stop channels.** Stop file fires on any change since arming; symlinks refused. Physical
-  input from `/dev/input` stops Drive by default, so `ydotool` must never be used. Virtual
-  Wayland input does not appear in `/dev/input`.
-- **Keyboard.** Fixed US XKB keymap via `zwp_virtual_keyboard_v1`; `wtype` only for characters
-  or keys that keymap lacks, fed over stdin.
-- **Tile history.** `Session` keeps one `TileGrid` per display across snapshots so revision
-  numbers and dirty rects stay meaningful.
-- **Provider abstraction.** One `LlmProvider` trait with a streaming iterator of `Result<
-  AgentAction, ProviderError>`; CLI providers write prompts via private temp files, and the
-  parser supports non-streaming JSON responses as fallback.
-- **Overlay never acts on the desktop.** "Run Now" only records approval
-  (`UserIntent::ApproveCountdown`); `SafetyGate::confirm` still refuses until `ready_at`
-  (`Refusal::CountdownRunning`), and Cancel remains live.
-- **Cancel is a stop channel.** Cancel, Stop and Esc set a latch made fresh for each run, which
-  `StopSwitch` shows the gate through `StopMonitor::poll`; `Session::confirm` polls it until the
-  last moment. The latch is not reported in `armed()`: Drive still needs a channel that works
-  without the overlay. A stop during a hung model request ends the run when the next item arrives.
-- **Plain Esc is not always available.** It is bound globally only during a run, and Hyprland
-  refuses it. The countdown therefore names a key only once the compositor has bound it.
-- **Takeover per mode.** Drive waits 1s for the user's hands, then any physical input stops it, the
-  mouse on its way to Cancel included. Other modes need Esc twice. Both need the `input` group.
-- **Only the user's pen captures the pointer.** `click_through_for()` is false solely while
-  `pen_active`; no agent mode captures input, and a run clears the pen. The HUD uses
-  `OverlayInput::Regions`, canvases `OverlayInput::None`/`All`. Keys are released while the
-  agent runs, except while the user decides a countdown, and must be requested again after.
-- **Overlay state is Rune-free.** `state.rs` holds the reducer; Rune only lives in views/app.
-  `Hub` locks with poison recovery so a panic cannot kill Stop/Cancel. State must survive
-  calls made before surfaces exist (`Hub::sync` after attach).
-- **Kite stays out of its screenshots.** Wayland has no per-surface exclusion, so
-  `OverlayController::clear` draws every overlay surface transparent and waits until those frames
-  are presented; no confirmation within 1s fails the capture. The guard restores them on drop.
-  It shows as a short blink. The settings window is not covered, but cannot be open during a run.
-- **Displays are snapshotted at launch.** Displays plugged in later get no canvas until the
-  application restarts. Unmatched displays are logged and skipped.
-- **Strokes are single-display.** Ink does not name its display, so `OverlayScene` tracks
-  `ink_display`; drawing elsewhere errors until cleared, and ink is handed over once on submit.
+- **Permits are the safety boundary.** `Permit<T>` is constructible only inside `safety.rs`, is not `Clone`, and backends accept only permits. Never add a public constructor or a backend method taking raw `InputOp`/`AxOp`.
+- **Session is the only action path.** The brain and overlay never call backends directly; every `AgentAction` goes through `Session::step`/`confirm`, including fake providers.
+- **Secret handling is structural, within the focused window's AT-SPI view.** `AxTree::new` is the only constructor; it redacts password roles/attributes and descendants, password text is never requested from AT-SPI, and reported sensitive bounds are blacked out in the frame *before* tile hashing and JPEG composition. **Limit:** `Session::observe` queries AT-SPI for the **focused window only**, while capturing the **entire display**; secrets in other windows on that display, in apps without AT-SPI, or as ordinary text (terminals, `.env` files, editors) remain in the JPEG sent to the configured provider. The overlay's `describe()` logs character counts, never typed text.
+- **Default provider & full-display capture.** Unconfigured `BrainConfig::default()` uses `openai_compat` on local loopback `http://127.0.0.1:11434/v1` (`qwen2.5:7b`, empty `api_key_env`) and local `hex_cli` STT; screen content only leaves the machine once a remote or CLI provider is configured. Capturing the full display, without blacking out what lies outside the focused window, is the owner's decision (see DECISIONS.md).
+- **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash under a target point must match between `seen` and `now`. After a stale refusal the runner aborts the rest of the batch and feeds staleness back before re-observing.
+- **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`); `confirm()` re-runs every check. Headless runs deny confirmation unless `--allow-confirm`. The typed-text buffer joins text across actions (`su` + `do` is judged as `sudo`).
+- **Stop channels.** Stop file fires on any change since arming; symlinks refused. Physical input from `/dev/input` stops Drive, so `ydotool` must never be used. Virtual Wayland input does not appear in `/dev/input`.
+- **Keyboard.** Fixed US XKB keymap via `zwp_virtual_keyboard_v1`; `wtype` only for characters or keys that keymap lacks, fed over stdin.
+- **Tile history.** `Session` keeps one `TileGrid` per display across snapshots so revision numbers and dirty rects stay meaningful.
+- **Provider abstraction.** One `LlmProvider` trait with a streaming iterator of `Result<AgentAction, ProviderError>`; CLI providers write prompts via private temp files, and the parser supports non-streaming JSON responses as fallback.
+- **Overlay never acts on the desktop.** "Run Now" only records approval (`UserIntent::ApproveCountdown`); `SafetyGate::confirm` still refuses until `ready_at` (`Refusal::CountdownRunning`), and Cancel remains live.
+- **Cancel is a stop channel.** Cancel, Stop and Esc set a latch made fresh for each run, which `StopSwitch` shows the gate through `StopMonitor::poll`; `Session::confirm` polls it until the last moment. The latch is not reported in `armed()`: Drive still needs a channel that works without the overlay. A stop during a hung model request ends the run when the next item arrives.
+- **Plain Esc is not always available.** It is bound globally only during a run, and Hyprland refuses it. The countdown therefore names a key only once the compositor has bound it.
+- **Takeover per mode.** Drive waits 1s for the user's hands, then any physical input stops it, the mouse on its way to Cancel included. Other modes need Esc twice. Both need the `input` group.
+- **Only the user's pen captures the pointer.** `click_through_for()` is false solely while `pen_active`; no agent mode captures input, and a run clears the pen. The HUD uses `OverlayInput::Regions`, canvases `OverlayInput::None`/`All`. Keys are released while the agent runs, except while the user decides a countdown, and must be requested again after.
+- **Overlay state is Rune-free.** `state.rs` holds the reducer; Rune only lives in views/app. `Hub` locks with poison recovery so a panic cannot kill Stop/Cancel. State must survive calls made before surfaces exist (`Hub::sync` after attach).
+- **Kite stays out of its screenshots.** Wayland has no per-surface exclusion, so `OverlayController::clear` draws every overlay surface transparent and waits until those frames are presented; no confirmation within 1s fails the capture. The guard restores them on drop. It shows as a short blink. The settings window is not covered, but cannot be open during a run.
+- **Displays are snapshotted at launch.** Displays plugged in later get no canvas until the application restarts. Unmatched displays are logged and skipped.
+- **Strokes are single-display.** Ink does not name its display, so `OverlayScene` tracks `ink_display`; drawing elsewhere errors until cleared, and ink is handed over once on submit.
 - **Countdown banner forces the HUD bar** and cannot be folded to the orb while pending.
-- **One run at a time.** `Submit` is ignored while running or when prompt and ink are empty;
-  mode cannot change while running; `TogglePen` is refused while running.
-- **Honest limits today:** the app was tested on isolated, nested Hyprland and headless labwc, with
-  one display and no physical input devices, microphone or real provider. Without Hyprland there
-  is no window identity, so Drive and Background refuse.
-  Portal capture/remote-desktop sessions are only probed. macOS and Windows are stubs. The
-  destructive classifier is label/keyword based. Memory
-  files are loaded, not written automatically except explicit notes and timings.
+- **One run at a time.** `Submit` is ignored while running or when prompt and ink are empty; mode cannot change while running; `TogglePen` is refused while running.
+- **Honest limits today:** the app was tested on isolated, nested Hyprland and headless labwc, with one display and no physical input devices, microphone or real provider. Without Hyprland there is no window identity, so Drive and Background refuse. Portal capture/remote-desktop sessions are only probed. macOS and Windows are stubs. The destructive classifier is label/keyword based. Memory files are loaded, not written automatically except explicit notes and timings.

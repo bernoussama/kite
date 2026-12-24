@@ -110,3 +110,9 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Vendor `xx-hotkey-v1.xml` and generate its client code, with the `Interface` tables written by hand.
 - **Why**: The generated tables need `unsafe`, which the workspace forbids. The protocol gives press and release, which push-to-talk needs, without touching the user's config.
 - **Rejected alternatives**: The GlobalShortcuts portal, which leaves the chords to the user's config; `hyprctl keyword bind`.
+
+### 2026-12-24: Saving settings merges only changed keys
+
+- **Choice**: `BrainConfig::save_changes` writes only values that differ from the config loaded before the edit, through a temporary file and rename, following a symlink to its target.
+- **Why**: Environment overrides (`KITE_*`) stay temporary, hand-written comments and unknown keys survive, and a failed write does not truncate the user's config.
+- **Rejected alternatives**: Serialising the whole config over the file (drops comments and unknown keys, makes env overrides permanent); writing in place.
