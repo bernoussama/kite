@@ -5,14 +5,14 @@ use crate::draft::SettingsDraft;
 use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
 use crate::state::{HudForm, Tone, UiMsg, UiState, UserIntent, relative_to};
-use kite_brain::config::BrainConfig;
+use kite_brain::config::{BrainConfig, Position};
 use kite_brain::runner::RunEvent;
 use kite_core::coords::{DisplayRect, GlobalPt};
 use kite_core::screen_graph::ScreenSnapshot;
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Display, DisplayTarget, KeyPolicy, Live, OverlayHandle,
-    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, RunOptions,
-    ScreenEdge, WindowSpec, el,
+    Align, App, AppHandle, AppSpec, CloseResponse, Display, DisplayTarget, KeyPolicy, Live,
+    OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec,
+    RunOptions, ScreenEdge, WindowSpec, el,
 };
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -134,6 +134,7 @@ pub(crate) struct Flags {
     settings_open: bool,
     /// Keystrokes must reach the app below: the agent is driving it, or the bar is folded.
     keys_released: bool,
+    position: Position,
 }
 
 impl Flags {
@@ -143,6 +144,7 @@ impl Flags {
             click_through: ui.click_through_for(),
             settings_open: ui.settings_open,
             keys_released: (ui.hud.running && !deciding) || ui.hud.form == HudForm::Orb,
+            position: ui.settings.position,
         }
     }
 }
@@ -152,6 +154,19 @@ struct Surfaces {
     hud: OverlayHandle<HudView>,
     settings: AppHandle<SettingsView>,
     applied: Flags,
+}
+
+/// Compositors keep this clear of the space that bars reserve.
+fn at_edge(position: Position) -> OverlayPlacement {
+    OverlayPlacement::Edge {
+        edge: match position {
+            Position::Bottom => ScreenEdge::Bottom,
+            Position::Top => ScreenEdge::Top,
+        },
+        margin: 0.0,
+        align: Align::Center,
+        inset: 0.0,
+    }
 }
 
 fn canvas_input(click_through: bool) -> OverlayInput {
@@ -190,6 +205,9 @@ impl Surfaces {
                 canvas.release_keys();
             }
             canvas.update(|_, _| {});
+        }
+        if flags.position != before.position {
+            self.hud.set_placement(Some(at_edge(flags.position)));
         }
         match (before.keys_released, flags.keys_released) {
             (false, true) => self.hud.release_keys(),
@@ -276,11 +294,7 @@ impl OverlayController {
 
     /// Show a problem outside a run.
     pub fn fail(&self, text: impl Into<String>) {
-        let text = text.into();
-        self.hub.change(|ui| {
-            ui.log(Tone::Error, text.clone());
-            ui.set_status(Tone::Error, text);
-        });
+        self.hub.change(|ui| ui.fail(text));
     }
 
     /// Take everything Kite draws off the screen until the result is dropped. Returns once
@@ -382,8 +396,8 @@ fn attach(app: &mut App<()>, hub: &Hub, native: &[Display]) {
         canvases.push(app.overlay(spec, CanvasView::new(hub.clone(), display.clone())));
     }
     let spec = OverlaySpec::new("kite-hud", hud::SURFACE, hud::view)
-        .edge(ScreenEdge::Bottom)
         .options(OverlayOptions {
+            placement: Some(at_edge(flags.position)),
             display: hud_display,
             level: OverlayLevel::AboveOverlays,
             input: OverlayInput::Regions,

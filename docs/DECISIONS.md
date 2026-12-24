@@ -170,3 +170,10 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: Browsers show no controls without it, which left the model with pixels only. The owner does not want it on otherwise, since apps do extra work for it.
 - **Cost**: A browser started before Kite has to be restarted once to show its controls.
 - **Rejected alternatives**: Leaving it on; asking the user to set it.
+
+### 2026-12-24: The folded icon shows Kite's side too
+
+- **Choice**: Beside the folded icon Kite shows its answer in full, errors, the current step and the countdown, not only the user's words. A countdown no longer opens the bar. The overlay sits at the bottom or the top of the screen.
+- **Why**: The owner works with Kite folded and saw only their own transcription.
+- **Cost**: An answer covers part of the app for 8 seconds plus a second per 15 characters. Clicks pass through its text, except in an answer long enough to scroll.
+- **Rejected alternatives**: Desktop notifications, which would end up in the pictures sent to the model; opening the bar for each answer.

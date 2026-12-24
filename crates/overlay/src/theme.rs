@@ -95,6 +95,7 @@ icons! {
     UNDO = "kite-undo", r#"<path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/>"#;
     GEAR = "kite-settings", r#"<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>"#;
     FOLD = "kite-fold", r#"<path d="M5 12h14"/>"#;
+    CLOSE = "kite-close", r#"<path d="M6 6l12 12M18 6L6 18"/>"#;
     CHEVRON_UP = "kite-chevron-up", r#"<path d="M6 15l6-6 6 6"/>"#;
     CHEVRON_DOWN = "kite-chevron-down", r#"<path d="M6 9l6 6 6-6"/>"#;
     KITE = "kite-mark", r#"<path d="M12 2l7 8-7 12-7-12zM12 2v20M5 10h14"/>"#;

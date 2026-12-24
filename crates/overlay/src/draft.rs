@@ -1,6 +1,8 @@
 //! An editable copy of [`BrainConfig`]: every field as the text the user is typing.
 
-use kite_brain::config::{BrainConfig, CliTool, Microphone, ProviderConfig, SttConfig, Thinking};
+use kite_brain::config::{
+    BrainConfig, CliTool, Microphone, Position, ProviderConfig, SttConfig, Thinking,
+};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +93,7 @@ impl Field {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub hands_free: bool,
+    pub position: Position,
     pub traces: bool,
     /// None leaves it to the model.
     pub thinking: Option<Thinking>,
@@ -107,6 +110,7 @@ impl SettingsDraft {
     pub fn new(config: &BrainConfig) -> Self {
         let mut draft = Self {
             hands_free: config.hands_free,
+            position: config.position,
             traces: config.traces,
             thinking: config.thinking,
             microphone: config.microphone.clone(),
@@ -292,6 +296,7 @@ impl SettingsDraft {
         Ok(BrainConfig {
             provider,
             hands_free: self.hands_free,
+            position: self.position,
             traces: self.traces,
             thinking: self.thinking,
             stt,
@@ -331,7 +336,7 @@ mod tests {
     #[test]
     fn every_provider_and_stt_choice_round_trips_and_keeps_hidden_settings() {
         for toml in [
-            "hands_free = true\ntraces = false\nthinking = \"xhigh\"\nmax_tokens = 77\nheadless_deny_confirm = false",
+            "hands_free = true\nposition = \"top\"\ntraces = false\nthinking = \"xhigh\"\nmax_tokens = 77\nheadless_deny_confirm = false",
             "max_tokens = 77\n[provider]\ntype = \"anthropic\"\nmodel = \"m\"\n[stt]\ntype = \"disabled\"",
             "[microphone]\nid = \"pulseaudio:usb\"\nname = \"Desk\"",
             "max_tokens = 77\n[provider]\ntype = \"cli\"\ntool = \"opencode\"\nmodel = \"zai/glm-5.4\"\n[stt]\ntype = \"openai_compat\"",

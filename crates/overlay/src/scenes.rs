@@ -7,7 +7,7 @@ use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
 use crate::state::{HudForm, Speech, StrokeDraft, UiMsg, UiState};
 use crate::theme;
-use kite_brain::config::{BrainConfig, CliTool, Microphone, Thinking};
+use kite_brain::config::{BrainConfig, CliTool, Microphone, Position, Thinking};
 use kite_brain::runner::RunEvent;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
@@ -15,11 +15,16 @@ use kite_core::screen_graph::{AxNode, AxTree, Frame, ScreenSnapshot, TileGrid};
 use rune::{App, AppSpec, Color, Cx, El, col, el, text};
 use std::sync::Arc;
 
-pub const SCENES: [&str; 8] = [
+pub const SCENES: [&str; 13] = [
     "hud-bar",
+    "hud-bar-top",
     "hud-orb",
     "hud-heard",
     "hud-orb-heard",
+    "hud-orb-reply",
+    "hud-orb-reply-top",
+    "hud-orb-error",
+    "hud-orb-countdown",
     "guide-and-ink",
     "countdown",
     "settings",
@@ -45,8 +50,11 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
     }
     let hub = hub();
     match scene {
-        "hud-bar" => {
+        "hud-bar" | "hud-bar-top" => {
             hub.change(bar);
+            if scene == "hud-bar-top" {
+                hub.change(at_top);
+            }
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "hud-orb" => {
@@ -58,6 +66,29 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
             if scene == "hud-orb-heard" {
                 hub.dispatch(UiMsg::SetForm(HudForm::Orb));
             }
+            hud_app(hub).args(flags.to_vec()).try_run()
+        }
+        "hud-orb-reply" | "hud-orb-reply-top" | "hud-orb-error" => {
+            hub.change(heard);
+            hub.change(|ui| {
+                let end = match scene {
+                    "hud-orb-error" => RunEvent::Error("The model did not answer in time.".into()),
+                    _ => RunEvent::Done(REPLY.into()),
+                };
+                ui.apply_run_event(&end);
+                let _ = ui.end_run();
+            });
+            if scene == "hud-orb-reply-top" {
+                hub.change(at_top);
+            }
+            hub.dispatch(UiMsg::SetForm(HudForm::Orb));
+            hud_app(hub).args(flags.to_vec()).try_run()
+        }
+        "hud-orb-countdown" => {
+            hub.change(|ui| ui.stop_keys.push("Super+Alt+Escape".into()));
+            hub.change(heard);
+            hub.change(countdown);
+            hub.dispatch(UiMsg::SetForm(HudForm::Orb));
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "countdown" => {
@@ -87,6 +118,14 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
             SCENES.join(", ")
         )),
     }
+}
+
+const REPLY: &str = "Two-factor sign-in is under Security, in the second group. It is off. \
+    Turn it on with the switch, then scan the code with your authenticator app. \
+    Keep the backup codes somewhere safe: they are shown only once.";
+
+fn at_top(ui: &mut UiState) {
+    ui.settings.position = Position::Top;
 }
 
 fn hub() -> Hub {

@@ -1,12 +1,15 @@
 //! The floating command bar, its folded orb, and the destructive-action countdown.
 
-use crate::state::{CountdownBanner, HudForm, HudState, Tone, UiMsg, UiState, Voice};
+use crate::state::{
+    CountdownBanner, HudForm, HudState, LogEntry, Reply, Tone, UiMsg, UiState, Voice,
+};
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
+use kite_brain::config::Position;
 use kite_core::action::RunMode;
 use rune::{
-    Cx, El, FileDialogOptions, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
-    text_input,
+    Color, Cx, El, FileDialogOptions, Icon, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon,
+    row, text, text_input,
 };
 use std::time::Duration;
 
@@ -15,6 +18,11 @@ pub const SURFACE: (f32, f32) = (720.0, 480.0);
 const WIDTH: f32 = 680.0;
 /// How long recognised words stay over the folded orb.
 const HEARD_SECS: f64 = 8.0;
+/// How much of a reply one can read in a second.
+const READ_CHARS: f64 = 15.0;
+const REPLY_HEIGHT: f32 = 240.0;
+/// A reply that may not fit takes the pointer, to scroll. Shorter ones let it through.
+const LONG_REPLY: usize = 900;
 
 const MODES: [(RunMode, &str, &str); 4] = [
     (RunMode::DryRun, "mode-dry-run", "Dry run"),
@@ -28,9 +36,37 @@ pub struct HudView {
     prompt: TextEdit,
     /// The countdown on screen: its id, when it appeared and how long it runs.
     countdown: Option<(u64, f64, u64)>,
-    /// The words shown over the folded orb: their id and when they appeared.
-    heard: Option<(u64, f64)>,
-    heard_up: bool,
+    heard: Timed,
+    reply: Timed,
+}
+
+/// Something beside the folded orb that goes away by itself.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Timed {
+    /// Its id, and when it appeared.
+    shown: Option<(u64, f64)>,
+    up: bool,
+}
+
+impl Timed {
+    /// Start the clock of a new `id`, and take it down after `secs`. Whether that changed it.
+    fn follow(&mut self, id: Option<u64>, secs: f64, clock: f64, tx: &mut Tx) -> bool {
+        let before = *self;
+        if self.shown.map(|(shown, _)| shown) != id {
+            self.shown = id.map(|id| (id, clock));
+        }
+        let left = self.shown.map_or(0.0, |(_, since)| since + secs - clock);
+        self.up = left > 0.0;
+        if self.up {
+            tx.wake_after(Duration::from_secs_f64(left));
+        }
+        before != *self
+    }
+}
+
+/// Long enough to notice a reply and read it.
+fn reading_secs(text: &str) -> f64 {
+    HEARD_SECS + text.chars().count() as f64 / READ_CHARS
 }
 
 impl HudView {
@@ -40,8 +76,8 @@ impl HudView {
             hub,
             prompt,
             countdown: None,
-            heard: None,
-            heard_up: false,
+            heard: Timed::default(),
+            reply: Timed::default(),
         }
     }
 
@@ -52,13 +88,20 @@ impl HudView {
 
 /// Follow prompt changes made elsewhere (a transcript, a submit) and count down.
 pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
-    let (prompt, banner, heard) = {
+    let (prompt, banner, heard, reply) = {
         let ui = lock(&s.hub.ui);
         let stale = (ui.hud.prompt != s.prompt.text).then(|| ui.hud.prompt.clone());
         let banner = ui.hud.countdown.as_ref().map(|b| (b.id, b.secs_left));
-        (stale, banner, ui.hud.heard.id)
+        let heard = Some(ui.hud.heard.id).filter(|id| *id > 0);
+        let reply = ui.hud.reply.as_ref();
+        let reply = reply.map(|r| (r.id, reading_secs(&r.text)));
+        (stale, banner, heard, reply)
     };
-    let mut changed = prompt.is_some() | show_heard(s, heard, clock, tx);
+    let (reply, reading) = reply.unzip();
+    let mut changed = prompt.is_some()
+        | s.heard.follow(heard, HEARD_SECS, clock, tx)
+        | s.reply
+            .follow(reply, reading.unwrap_or_default(), clock, tx);
     if let Some(prompt) = prompt {
         s.prompt = TextEdit::new(prompt);
     }
@@ -82,63 +125,138 @@ pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Start the clock of new words, and take them down when it runs out.
-fn show_heard(s: &mut HudView, id: u64, clock: f64, tx: &mut Tx) -> bool {
-    let before = s.heard;
-    if id > 0 && before.is_none_or(|(shown, _)| shown != id) {
-        s.heard = Some((id, clock));
-    }
-    if let Some((_, since)) = s.heard
-        && since + HEARD_SECS > clock
-    {
-        tx.wake_after(Duration::from_secs_f64(since + HEARD_SECS - clock));
-    }
-    let up = |heard: Option<(u64, f64)>| heard.is_some_and(|(_, t)| t + HEARD_SECS > clock);
-    let was_up = std::mem::replace(&mut s.heard_up, up(s.heard));
-    before != s.heard || was_up != s.heard_up
-}
-
 pub fn view(s: &HudView, _: &mut Cx<HudView>) -> El {
     let ui = lock(&s.hub.ui);
-    let content = match ui.hud.form {
-        HudForm::Orb => col()
-            .items_center()
-            .gap(10.0)
-            .children(s.heard_up.then(|| bubble(&ui.hud.heard.words)))
-            .child(orb(ui.hud.hands_free)),
-        HudForm::Bar => bar(s, &ui),
+    let top = ui.settings.position == Position::Top;
+    let mut content = match ui.hud.form {
+        HudForm::Orb => vec![orb(ui.hud.hands_free)],
+        HudForm::Bar => vec![bar(s, &ui)],
     };
-    col()
-        .w_full()
-        .h_full()
-        .justify_end()
-        .items_center()
-        .pb(20.0)
+    if ui.hud.form == HudForm::Orb {
+        content.extend(talk(s, &ui));
+    }
+    // From the edge of the screen inwards.
+    if !top {
+        content.reverse();
+    }
+    let surface = col().w_full().h_full().items_center().gap(10.0);
+    let surface = if top {
+        surface.pt(20.0)
+    } else {
+        surface.justify_end().pb(20.0)
+    };
+    surface
         .layer_opacity(theme::shown(&ui))
         .on_escape(|s: &mut HudView, _| s.send(UiMsg::Escape))
-        .child(content)
+        .children(content)
 }
 
-fn bubble(words: &str) -> El {
-    said(words)
+/// What the bar would tell, beside the folded orb. Only its buttons take clicks: the app
+/// beneath gets the rest.
+fn talk(s: &HudView, ui: &UiState) -> Option<El> {
+    let hud = &ui.hud;
+    let words = (!hud.heard.words.is_empty() && (s.heard.up || s.reply.up || hud.running))
+        .then(|| said(&hud.heard.words));
+    let reply = hud.reply.as_ref().filter(|_| s.reply.up).map(reply);
+    let now = match &hud.countdown {
+        Some(banner) => Some(countdown(banner, ui.stop_keys.last())),
+        None => hud.running.then(|| step(&hud.status)),
+    };
+    // During a run the reply is still the one to the request before.
+    let rows = if hud.running {
+        [reply, words, now]
+    } else {
+        [words, reply, now]
+    };
+    let mut rows = rows.into_iter().flatten();
+    let mut panel = col()
+        .key("talk")
+        .role("group")
+        .label("Kite")
         .max_w(WIDTH)
         .px(14.0)
-        .py(10.0)
+        .py(12.0)
+        .gap(10.0)
         .radius(14.0)
         .fill(PANEL)
         .border(1.0, LINE)
         .shadow(4.0, 16.0, theme::OUTLINE.alpha(0.45))
+        .child(rows.next()?);
+    // The reason to stop needs room beside the buttons, however short the words.
+    if hud.countdown.is_some() {
+        panel = panel.w(WIDTH);
+    }
+    for (row, key) in rows.zip(["talk-rule", "talk-rule-2"]) {
+        panel = panel.child(rule(key)).child(row);
+    }
+    Some(panel)
+}
+
+/// Who is speaking, then what.
+fn line(who: &'static str, i: &'static Icon, color: Color, content: El) -> El {
+    row()
+        .role("status")
+        .label(who)
+        .gap(10.0)
+        .items_start()
+        .child(
+            row()
+                .h(20.0)
+                .items_center()
+                .child(icon(i, 16.0).color(color)),
+        )
+        .child(content.shrink().min_w(0.0))
 }
 
 /// What Kite understood, so a misheard word is easy to notice.
 fn said(words: &str) -> El {
-    row().key("heard").role("status").child(
-        text(format!("\u{201c}{words}\u{201d}"))
-            .live_region(LiveRegion::Polite)
-            .font(theme::BODY)
-            .color(TEXT)
-            .max_lines(3),
-    )
+    let words = text(format!("\u{201c}{words}\u{201d}"))
+        .live_region(LiveRegion::Polite)
+        .font(theme::BODY)
+        .color(MUTED)
+        .max_lines(3);
+    line("You said", &theme::MIC, MUTED, words).key("heard")
+}
+
+fn reply(reply: &Reply) -> El {
+    let (mark, color) = match reply.tone {
+        Tone::Error => (DANGER, DANGER),
+        Tone::Normal | Tone::You => (ACCENT, TEXT),
+    };
+    let words = text(reply.text.clone())
+        .live_region(LiveRegion::Polite)
+        .font(theme::BODY)
+        .color(color)
+        .wrap();
+    let words = col()
+        .key("reply-text")
+        .max_h(REPLY_HEIGHT)
+        .scroll(ScrollSpec::default())
+        .child(words);
+    let words = if reply.text.len() + 90 * reply.text.lines().count() > LONG_REPLY {
+        words.hit()
+    } else {
+        words
+    };
+    line("Kite", &theme::KITE, mark, words)
+        .key("reply")
+        .w_full()
+        .child(el().grow(1.0))
+        .child(
+            theme::icon_button("dismiss", "Dismiss", &theme::CLOSE, false)
+                .size(24.0, 24.0)
+                .hit()
+                .on_press(|s: &mut HudView| s.send(UiMsg::DismissReply)),
+        )
+}
+
+fn step(status: &LogEntry) -> El {
+    let doing = text(status.text.clone())
+        .live_region(LiveRegion::Polite)
+        .font(theme::SMALL)
+        .color(tone(status.tone))
+        .truncate();
+    line("Kite", &theme::KITE, ACCENT, doing).key("step")
 }
 
 fn orb(listening: bool) -> El {
@@ -161,6 +279,7 @@ fn orb(listening: bool) -> El {
 }
 
 fn bar(s: &HudView, ui: &UiState) -> El {
+    let top = ui.settings.position == Position::Top;
     let (hud, strokes, marks) = (&ui.hud, ui.scene.strokes.len(), ui.scene.annotations.len());
     let mut panel = col()
         .key("bar")
@@ -174,28 +293,34 @@ fn bar(s: &HudView, ui: &UiState) -> El {
         .fill(PANEL)
         .border(1.0, LINE)
         .shadow(6.0, 24.0, theme::OUTLINE.alpha(0.45));
+    let mut extras = Vec::new();
     if hud.log_open {
-        panel = panel.child(steps(hud)).child(rule("steps-rule"));
+        extras.push((steps(hud), "steps-rule"));
     }
     if !hud.heard.words.is_empty() && !hud.log_open {
-        panel = panel
-            .child(said(&hud.heard.words).w_full().px(4.0))
-            .child(rule("heard-rule"));
+        extras.push((said(&hud.heard.words).w_full().px(4.0), "heard-rule"));
     }
     if let Some(banner) = &hud.countdown {
-        panel = panel
-            .child(countdown(banner, ui.stop_keys.last()))
-            .child(rule("countdown-rule"));
+        extras.push((countdown(banner, ui.stop_keys.last()), "countdown-rule"));
     }
     if hud.pen_active || strokes > 0 || (marks > 0 && !hud.running) {
-        panel = panel
-            .child(ink_row(hud, strokes, marks).key("ink-row"))
-            .child(rule("ink-rule"));
+        extras.push((ink_row(hud, strokes, marks).key("ink-row"), "ink-rule"));
     }
-    // Keyed, so the prompt keeps its focus when a row above it comes or goes.
-    panel
-        .child(prompt_row(s, hud, strokes).key("prompt-row"))
-        .child(mode_row(hud).key("mode-row"))
+    // Keyed, so the prompt keeps its focus when a row beside it comes or goes.
+    let prompt = prompt_row(s, hud, strokes).key("prompt-row");
+    let modes = mode_row(hud, top).key("mode-row");
+    // The prompt stays at the edge of the screen, and the rest grows inwards.
+    if top {
+        panel = panel.child(prompt).child(modes);
+        for (extra, key) in extras {
+            panel = panel.child(rule(key)).child(extra);
+        }
+        return panel;
+    }
+    for (extra, key) in extras {
+        panel = panel.child(extra).child(rule(key));
+    }
+    panel.child(prompt).child(modes)
 }
 
 fn rule(key: &'static str) -> El {
@@ -258,15 +383,20 @@ fn prompt_row(s: &HudView, hud: &HudState, strokes: usize) -> El {
         .child(action)
 }
 
-fn mode_row(hud: &HudState) -> El {
+fn mode_row(hud: &HudState, top: bool) -> El {
     let modes = MODES.map(|(mode, key, label)| {
         theme::choice(key, label, mode == hud.mode, !hud.running)
             .on_press(move |s: &mut HudView| s.send(UiMsg::SetMode(mode)))
     });
-    let (steps_label, steps_icon) = if hud.log_open {
-        ("Hide steps", &theme::CHEVRON_DOWN)
+    let steps_label = if hud.log_open {
+        "Hide steps"
     } else {
-        ("Show steps", &theme::CHEVRON_UP)
+        "Show steps"
+    };
+    let steps_icon = if hud.log_open == top {
+        &theme::CHEVRON_UP
+    } else {
+        &theme::CHEVRON_DOWN
     };
     row()
         .w_full()
@@ -301,7 +431,7 @@ fn mode_row(hud: &HudState) -> El {
         )
 }
 
-fn tone(tone: Tone) -> rune::Color {
+fn tone(tone: Tone) -> Color {
     match tone {
         Tone::Normal | Tone::You => MUTED,
         Tone::Error => DANGER,
@@ -405,10 +535,12 @@ fn countdown(banner: &CountdownBanner, stop_key: Option<&String>) -> El {
         .gap(8.0)
         .child(
             theme::button("countdown-cancel", cancel, Weight::Primary, true)
+                .hit()
                 .on_press(|s: &mut HudView| s.send(UiMsg::CancelCountdown)),
         )
         .child(
             theme::button("countdown-run", "Run Now", Weight::Plain, !banner.approved)
+                .hit()
                 .on_press(|s: &mut HudView| s.send(UiMsg::RunNow)),
         );
     row()
@@ -496,6 +628,32 @@ mod tests {
         frame(&mut rt, 0.1);
         assert_eq!(intents.try_recv(), Ok(UserIntent::CancelCountdown));
         assert_eq!(secs_left(&hub), None);
+    }
+
+    #[test]
+    fn a_reply_beside_the_orb_stays_long_enough_to_read_and_can_be_dismissed() {
+        let (hub, _intents, mut rt) = hud();
+        hub.dispatch(UiMsg::SetForm(HudForm::Orb));
+        let finish = |rt: &mut Runtime<HudView>, words: &str| {
+            hub.change(|ui| {
+                ui.apply_run_event(&RunEvent::Done(words.into()));
+                assert_eq!(ui.end_run(), None);
+            });
+            frame(rt, 0.0);
+        };
+        let up = |rt: &Runtime<HudView>| rt.find("reply").is_some();
+
+        finish(&mut rt, "Done.");
+        assert!(up(&rt));
+        frame(&mut rt, 9.0);
+        assert!(!up(&rt), "a short one is gone");
+
+        finish(&mut rt, &"word ".repeat(100));
+        frame(&mut rt, 30.0);
+        assert!(up(&rt), "a long one is not");
+        rt.click("dismiss");
+        frame(&mut rt, 0.1);
+        assert!(!up(&rt));
     }
 
     fn press(rt: &mut Runtime<HudView>, key: Key) {

@@ -71,6 +71,7 @@ Use Settings in the overlay, or edit the file:
 
 ```toml
 hands_free = false                      # true: always listen
+position = "bottom"                     # or "top", under your bar
 traces = true                           # false: keep no record of runs
 thinking = "low"                        # or "medium", "high", "xhigh", "max"; leave out for the model's default
 
@@ -129,7 +130,9 @@ A chosen microphone that is unplugged is reported, never swapped for another. `k
 one would be used, without recording. If Kite "heard nothing", check whether that microphone is muted;
 Kite does not change your audio settings.
 
-What Kite heard is shown in every mode: in the bar, over the folded orb for a few seconds, and in the log.
+What Kite heard is shown in every mode, in the bar and in the log. Folded to its icon, Kite shows beside it what you
+said, what it is doing, its answer or what went wrong, and a countdown with its Cancel button. An answer stays long
+enough to read, or until you dismiss it. Clicks on the text reach the app beneath.
 
 **Hands-free:** set Listen to Always in Settings and just talk. A small voice detector on this machine watches
 the microphone, and only speech is transcribed; silence and typing are dropped. One second of silence ends a

@@ -209,6 +209,15 @@ impl Microphone {
     }
 }
 
+/// The screen edge the overlay sits at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Position {
+    #[default]
+    Bottom,
+    Top,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrainConfig {
     #[serde(default)]
@@ -224,6 +233,8 @@ pub struct BrainConfig {
     /// Listen all the time and act on what is said, instead of only while asked to.
     #[serde(default)]
     pub hands_free: bool,
+    #[serde(default)]
+    pub position: Position,
     /// Keep a record of each run in the memory folder, screenshots included.
     #[serde(default = "default_traces")]
     pub traces: bool,
@@ -272,6 +283,7 @@ impl Default for BrainConfig {
             stt: SttConfig::default(),
             microphone: None,
             hands_free: false,
+            position: Position::default(),
             traces: default_traces(),
             max_turns: default_max_turns(),
             max_tokens: default_max_tokens(),

@@ -4,7 +4,7 @@ use crate::draft::{Field, ProviderKind, SettingsDraft, SttKind};
 use crate::state::UiMsg;
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
-use kite_brain::config::{CliTool, Microphone, Thinking};
+use kite_brain::config::{CliTool, Microphone, Position, Thinking};
 use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 pub const WINDOW: (f32, f32) = (640.0, 640.0);
@@ -63,6 +63,7 @@ pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
         .scroll(ScrollSpec::default())
         .child(section("Model").children(model(s)))
         .child(section("Speech").children(speech(s)))
+        .child(section("Overlay").child(labelled("Position", position(s))))
         .child(
             section("Limits")
                 .child(field(s, Field::MaxTurns, "Maximum turns"))
@@ -250,6 +251,18 @@ fn listen(s: &SettingsView) -> El {
         "Hold the hotkey, or press the microphone button"
     };
     explained(theme::choices("Listen", options), about)
+}
+
+fn position(s: &SettingsView) -> El {
+    let options = [
+        ("position-bottom", "Bottom", Position::Bottom),
+        ("position-top", "Top", Position::Top),
+    ];
+    let options = options.map(|(key, label, at)| {
+        theme::choice(key, label, at == s.draft.position, true)
+            .on_press(move |s: &mut SettingsView| s.draft.position = at)
+    });
+    theme::choices("Position", options)
 }
 
 fn traces(s: &SettingsView) -> El {

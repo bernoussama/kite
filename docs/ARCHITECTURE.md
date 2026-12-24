@@ -69,7 +69,7 @@ flowchart LR
 | Stubs | `crates/platform/src/macos/mod.rs`, `crates/platform/src/windows/mod.rs` | Compilable trait stubs returning `Unsupported` |
 | Overlay state | `crates/overlay/src/{state,draft}.rs` | Rune-free `UiState` reducer for `UiMsg`/`UserIntent` and `RunEvent`, stroke drafts ↔ `Stroke`, editable `SettingsDraft` |
 | Overlay surfaces | `crates/overlay/src/{app,canvas,hud,settings,theme,lib}.rs` | `OverlayApp` owns Rune `OverlaySpec` surfaces; `OverlayController` drives shared state from any thread; canvas/HUD/settings views; shared theme |
-| Headless scenes | `crates/overlay/src/scenes.rs`, `src/bin/kite-overlay-snap.rs`, `tests/snap.rs` | Render five named scenes to PNG/tree with no display server; rejects flags that could open a window |
+| Headless scenes | `crates/overlay/src/scenes.rs`, `src/bin/kite-overlay-snap.rs`, `tests/snap.rs` | Render named scenes to PNG/tree with no display server; rejects flags that could open a window |
 | Live test harness | `scripts/live-wayland-test.sh`, `crates/platform/tests/live_wayland.rs`, `crates/platform/tests/fixture.py` | Real GTK fixture inside throwaway headless labwc, never the user's desktop |
 
 ## Request / data lifecycle
@@ -125,6 +125,6 @@ flowchart LR
 - **Kite stays out of its screenshots.** Wayland has no per-surface exclusion, so `OverlayController::clear` draws every overlay surface transparent and waits until those frames are presented; no confirmation within 1s fails the capture. The guard restores them on drop. It shows as a short blink. The settings window is not covered, but cannot be open during a run.
 - **Displays are snapshotted at launch.** Displays plugged in later get no canvas until the application restarts. Unmatched displays are logged and skipped.
 - **Strokes are single-display.** Ink does not name its display, so `OverlayScene` tracks `ink_display`; drawing elsewhere errors until cleared, and ink is handed over once on submit.
-- **Countdown banner forces the HUD bar** and cannot be folded to the orb while pending.
+- **Folding hides nothing the user must see.** Beside the orb, `talk()` in `hud.rs` shows the words heard, the step, the countdown and `HudState::reply` (how the last run ended). A typed request is never shown there.
 - **One run at a time.** `Submit` is ignored while running or when prompt and ink are empty; mode cannot change while running; `TogglePen` is refused while running.
 - **Honest limits today:** the app was tested on isolated, nested Hyprland and headless labwc, with one display and no physical input devices, real microphone or real provider. Without Hyprland there is no window identity, so Drive and Background refuse. Portal capture/remote-desktop sessions are only probed. macOS and Windows are stubs. The destructive classifier is label/keyword based. Memory files are loaded, not written automatically except explicit notes and timings.
