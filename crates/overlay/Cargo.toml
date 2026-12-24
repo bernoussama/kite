@@ -1,0 +1,42 @@
+[package]
+name = "kite-overlay"
+description = "Rune GPU UI for Kite: click-through guide and ink canvas, HUD and settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+kite-brain.workspace = true
+kite-core.workspace = true
+
+# Default features minus media, web, spellcheck and image codecs Kite never shows.
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "60692252b953373ac66b1322550544fcb3999d4f"
+default-features = false
+features = [
+    "accessibility",
+    "cpu-boot",
+    "dbus",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "layer-effects",
+    "metal-backend",
+    "metal-wgsl-compiler",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "tooling",
+    "uber-shaders",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "wgsl-compiler",
+    "x11",
+]
+
+[lints]
+workspace = true

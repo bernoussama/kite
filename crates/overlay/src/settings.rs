@@ -1,0 +1,218 @@
+//! The Settings window: a form over [`SettingsDraft`].
+
+use crate::draft::{Field, ProviderKind, SettingsDraft, SttKind};
+use crate::state::UiMsg;
+use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
+use crate::{Hub, lock};
+use kite_brain::config::CliTool;
+use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
+
+pub const WINDOW: (f32, f32) = (640.0, 640.0);
+const LABEL_WIDTH: f32 = 150.0;
+
+pub struct SettingsView {
+    hub: Hub,
+    draft: SettingsDraft,
+    edits: [TextEdit; Field::ALL.len()],
+}
+
+impl SettingsView {
+    pub fn new(hub: Hub) -> Self {
+        let draft = lock(&hub.ui).settings.clone();
+        let mut view = Self {
+            hub,
+            draft,
+            edits: Default::default(),
+        };
+        view.fill();
+        view
+    }
+
+    /// Drop unsaved edits.
+    pub fn reload(&mut self) {
+        self.draft = lock(&self.hub.ui).settings.clone();
+        self.fill();
+    }
+
+    fn fill(&mut self) {
+        self.edits = Field::ALL.map(|f| TextEdit::new(self.draft.get(f)));
+    }
+
+    pub fn close(&mut self) {
+        self.hub.dispatch(UiMsg::CloseSettings);
+    }
+
+    fn save(&mut self) {
+        if self.draft.is_valid() {
+            self.hub
+                .dispatch(UiMsg::SaveSettings(Box::new(self.draft.clone())));
+            self.close();
+        }
+    }
+}
+
+pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
+    let form = col()
+        .key("form")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(24.0)
+        .gap(24.0)
+        .scroll(ScrollSpec::default())
+        .child(section("Model").children(model(s)))
+        .child(section("Speech").children(speech(s)))
+        .child(
+            section("Limits")
+                .child(field(s, Field::MaxTurns, "Maximum turns"))
+                .child(field(s, Field::ImageMaxWidth, "Screenshot width")),
+        )
+        .child(section("Memory").child(field(s, Field::MemoryDir, "Folder")));
+    let footer = row()
+        .w_full()
+        .px(24.0)
+        .py(14.0)
+        .gap(8.0)
+        .justify_end()
+        .child(
+            theme::button("cancel", "Cancel", Weight::Plain, true)
+                .on_press(|s: &mut SettingsView| s.close()),
+        )
+        .child(
+            theme::button("save", "Save", Weight::Primary, s.draft.is_valid())
+                .on_press(|s: &mut SettingsView| s.save()),
+        );
+    col()
+        .key("settings")
+        .on_escape(|s: &mut SettingsView, _| s.close())
+        .w_full()
+        .h_full()
+        .fill(PANEL)
+        .child(form)
+        .child(el().w_full().h(1.0).fill(LINE))
+        .child(footer)
+}
+
+fn section(title: &'static str) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(text(title).font(theme::HEADING).color(TEXT))
+}
+
+fn model(s: &SettingsView) -> Vec<El> {
+    let providers = ProviderKind::ALL.map(|kind| {
+        let (key, label) = match kind {
+            ProviderKind::OpenAiCompat => ("provider-openai", "OpenAI-compatible"),
+            ProviderKind::Anthropic => ("provider-anthropic", "Anthropic"),
+            ProviderKind::Cli(CliTool::Claude) => ("provider-claude", "Claude CLI"),
+            ProviderKind::Cli(CliTool::Codex) => ("provider-codex", "Codex CLI"),
+        };
+        theme::choice(key, label, kind == s.draft.provider(), true).on_press(
+            move |s: &mut SettingsView| {
+                s.draft.set_provider(kind);
+                s.fill();
+            },
+        )
+    });
+    let mut rows = vec![
+        labelled("Provider", theme::choices("Provider", providers)),
+        field(s, Field::Model, "Model"),
+    ];
+    if s.draft.shows(Field::BaseUrl) {
+        rows.push(field(s, Field::BaseUrl, "Base URL"));
+        rows.push(field(s, Field::KeyEnv, "API key variable"));
+    }
+    rows
+}
+
+fn speech(s: &SettingsView) -> Vec<El> {
+    let engines = SttKind::ALL.map(|kind| {
+        let (key, label) = match kind {
+            SttKind::HexCli => ("stt-hex", "Hex"),
+            SttKind::OpenAiCompat => ("stt-openai", "OpenAI-compatible"),
+            SttKind::Disabled => ("stt-off", "Off"),
+        };
+        theme::choice(key, label, kind == s.draft.stt(), true).on_press(
+            move |s: &mut SettingsView| {
+                s.draft.set_stt(kind);
+                s.fill();
+            },
+        )
+    });
+    let mut rows = vec![labelled(
+        "Transcription",
+        theme::choices("Transcription", engines),
+    )];
+    if s.draft.shows(Field::SttModel) {
+        rows.push(field(s, Field::SttModel, "Model"));
+        rows.push(field(s, Field::SttBaseUrl, "Base URL"));
+        rows.push(field(s, Field::SttKeyEnv, "API key variable"));
+    }
+    rows
+}
+
+fn labelled(label: &'static str, control: El) -> El {
+    row()
+        .w_full()
+        .items_start()
+        .child(
+            row()
+                .w(LABEL_WIDTH)
+                .h(36.0)
+                .items_center()
+                .child(text(label).font(theme::BODY).color(MUTED)),
+        )
+        .child(control)
+}
+
+fn field(s: &SettingsView, id: Field, label: &'static str) -> El {
+    let placeholder = match id {
+        Field::Model => "CLI default",
+        Field::KeyEnv | Field::SttKeyEnv => "None",
+        _ => "",
+    };
+    let problem = s.draft.problem(id);
+    let input = text_input(&s.edits[id as usize], theme::BODY)
+        .key(key(id))
+        .label(label)
+        .invalid(problem.is_some())
+        .placeholder(placeholder, MUTED)
+        .color(TEXT)
+        .caret_color(ACCENT)
+        .w_full()
+        .on_edit(move |s: &mut SettingsView| &mut s.edits[id as usize])
+        .on_input_change(move |s: &mut SettingsView, _| {
+            s.draft.set(id, s.edits[id as usize].text.clone());
+        })
+        .on_submit(|s: &mut SettingsView, _| s.save());
+    let mut control = col().grow(1.0).min_w(0.0).gap(6.0).child(
+        row()
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .items_center()
+            .radius(8.0)
+            .fill(FIELD)
+            .border(1.0, if problem.is_some() { DANGER } else { LINE })
+            .child(input),
+    );
+    if let Some(problem) = problem {
+        control = control.child(text(problem).font(theme::SMALL).color(DANGER));
+    }
+    labelled(label, control)
+}
+
+fn key(field: Field) -> &'static str {
+    match field {
+        Field::Model => "field-model",
+        Field::BaseUrl => "field-base-url",
+        Field::KeyEnv => "field-key-env",
+        Field::SttModel => "field-stt-model",
+        Field::SttBaseUrl => "field-stt-base-url",
+        Field::SttKeyEnv => "field-stt-key-env",
+        Field::MaxTurns => "field-max-turns",
+        Field::ImageMaxWidth => "field-image-width",
+        Field::MemoryDir => "field-memory-dir",
+    }
+}
