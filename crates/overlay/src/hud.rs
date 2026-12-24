@@ -13,6 +13,8 @@ use std::time::Duration;
 /// The HUD's fixed transparent surface. Only its panel takes clicks.
 pub const SURFACE: (f32, f32) = (720.0, 480.0);
 const WIDTH: f32 = 680.0;
+/// How long recognised words stay over the folded orb.
+const HEARD_SECS: f64 = 8.0;
 
 const MODES: [(RunMode, &str, &str); 4] = [
     (RunMode::DryRun, "mode-dry-run", "Dry run"),
@@ -26,6 +28,9 @@ pub struct HudView {
     prompt: TextEdit,
     /// The countdown on screen: its id, when it appeared and how long it runs.
     countdown: Option<(u64, f64, u64)>,
+    /// The words shown over the folded orb: their id and when they appeared.
+    heard: Option<(u64, f64)>,
+    heard_up: bool,
 }
 
 impl HudView {
@@ -35,6 +40,8 @@ impl HudView {
             hub,
             prompt,
             countdown: None,
+            heard: None,
+            heard_up: false,
         }
     }
 
@@ -45,13 +52,13 @@ impl HudView {
 
 /// Follow prompt changes made elsewhere (a transcript, a submit) and count down.
 pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
-    let (prompt, banner) = {
+    let (prompt, banner, heard) = {
         let ui = lock(&s.hub.ui);
         let stale = (ui.hud.prompt != s.prompt.text).then(|| ui.hud.prompt.clone());
         let banner = ui.hud.countdown.as_ref().map(|b| (b.id, b.secs_left));
-        (stale, banner)
+        (stale, banner, ui.hud.heard.id)
     };
-    let mut changed = prompt.is_some();
+    let mut changed = prompt.is_some() | show_heard(s, heard, clock, tx);
     if let Some(prompt) = prompt {
         s.prompt = TextEdit::new(prompt);
     }
@@ -75,10 +82,30 @@ pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Start the clock of new words, and take them down when it runs out.
+fn show_heard(s: &mut HudView, id: u64, clock: f64, tx: &mut Tx) -> bool {
+    let before = s.heard;
+    if id > 0 && before.is_none_or(|(shown, _)| shown != id) {
+        s.heard = Some((id, clock));
+    }
+    if let Some((_, since)) = s.heard
+        && since + HEARD_SECS > clock
+    {
+        tx.wake_after(Duration::from_secs_f64(since + HEARD_SECS - clock));
+    }
+    let up = |heard: Option<(u64, f64)>| heard.is_some_and(|(_, t)| t + HEARD_SECS > clock);
+    let was_up = std::mem::replace(&mut s.heard_up, up(s.heard));
+    before != s.heard || was_up != s.heard_up
+}
+
 pub fn view(s: &HudView, _: &mut Cx<HudView>) -> El {
     let ui = lock(&s.hub.ui);
     let content = match ui.hud.form {
-        HudForm::Orb => orb(),
+        HudForm::Orb => col()
+            .items_center()
+            .gap(10.0)
+            .children(s.heard_up.then(|| bubble(&ui.hud.heard.words)))
+            .child(orb(ui.hud.hands_free)),
         HudForm::Bar => bar(s, &ui),
     };
     col()
@@ -92,7 +119,29 @@ pub fn view(s: &HudView, _: &mut Cx<HudView>) -> El {
         .child(content)
 }
 
-fn orb() -> El {
+fn bubble(words: &str) -> El {
+    said(words)
+        .max_w(WIDTH)
+        .px(14.0)
+        .py(10.0)
+        .radius(14.0)
+        .fill(PANEL)
+        .border(1.0, LINE)
+        .shadow(4.0, 16.0, theme::OUTLINE.alpha(0.45))
+}
+
+/// What Kite understood, so a misheard word is easy to notice.
+fn said(words: &str) -> El {
+    row().key("heard").role("status").child(
+        text(format!("\u{201c}{words}\u{201d}"))
+            .live_region(LiveRegion::Polite)
+            .font(theme::BODY)
+            .color(TEXT)
+            .max_lines(3),
+    )
+}
+
+fn orb(listening: bool) -> El {
     el().key("orb")
         .role("button")
         .label("Open Kite")
@@ -107,7 +156,7 @@ fn orb() -> El {
         .hover(theme::HOVER)
         .border(1.0, LINE)
         .shadow(4.0, 16.0, theme::OUTLINE.alpha(0.45))
-        .child(icon(&theme::KITE, 24.0).color(TEXT))
+        .child(icon(&theme::KITE, 24.0).color(if listening { ACCENT } else { TEXT }))
         .on_press(|s: &mut HudView| s.send(UiMsg::SetForm(HudForm::Bar)))
 }
 
@@ -127,6 +176,11 @@ fn bar(s: &HudView, ui: &UiState) -> El {
         .shadow(6.0, 24.0, theme::OUTLINE.alpha(0.45));
     if hud.log_open {
         panel = panel.child(steps(hud)).child(rule("steps-rule"));
+    }
+    if !hud.heard.words.is_empty() && !hud.log_open {
+        panel = panel
+            .child(said(&hud.heard.words).w_full().px(4.0))
+            .child(rule("heard-rule"));
     }
     if let Some(banner) = &hud.countdown {
         panel = panel
@@ -149,8 +203,11 @@ fn rule(key: &'static str) -> El {
 }
 
 fn prompt_row(s: &HudView, hud: &HudState, strokes: usize) -> El {
-    let ready = !s.prompt.text.trim().is_empty() || strokes > 0 || hud.voice != Voice::Off;
+    let ready = !s.prompt.text.trim().is_empty()
+        || strokes > 0
+        || (hud.voice != Voice::Off && !hud.hands_free);
     let voice = match hud.voice {
+        _ if hud.hands_free => "Pause listening",
         Voice::Off => "Speak",
         Voice::Listening => "Stop listening",
         Voice::Transcribing => "Transcribing",
@@ -189,7 +246,7 @@ fn prompt_row(s: &HudView, hud: &HudState, strokes: usize) -> El {
         )
         .child(
             theme::icon_button("voice", voice, &theme::MIC, hud.voice != Voice::Off)
-                .disabled(hud.voice == Voice::Transcribing)
+                .disabled(hud.voice == Voice::Transcribing && !hud.hands_free)
                 .on_press(|s: &mut HudView| s.send(UiMsg::ToggleVoice)),
         )
         .child(
@@ -246,7 +303,7 @@ fn mode_row(hud: &HudState) -> El {
 
 fn tone(tone: Tone) -> rune::Color {
     match tone {
-        Tone::Normal => MUTED,
+        Tone::Normal | Tone::You => MUTED,
         Tone::Error => DANGER,
     }
 }
@@ -266,10 +323,15 @@ fn steps(hud: &HudState) -> El {
     list.scroll(ScrollSpec { stick_bottom: true })
         .children(hud.log.iter().map(|entry| {
             let color = match entry.tone {
-                Tone::Normal => TEXT,
+                Tone::Normal => MUTED,
+                Tone::You => TEXT,
                 Tone::Error => DANGER,
             };
-            text(entry.text.clone())
+            let text_of = match entry.tone {
+                Tone::You => format!("You: {}", entry.text),
+                _ => entry.text.clone(),
+            };
+            text(text_of)
                 .font(theme::SMALL)
                 .color(color)
                 .wrap()

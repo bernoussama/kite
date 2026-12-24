@@ -21,10 +21,12 @@ fn check(scene: &str, dir: &Path) {
             "1 mark",
         ],
         "hud-orb" => &["Open Kite"],
+        "hud-heard" => &["two-factor sign-in", "Pause listening", "Thinking"],
+        "hud-orb-heard" => &["two-factor sign-in", "Open Kite"],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
         "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
         // "luna" is typed, so the other models are not shown.
-        "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna"],
+        "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna", "Extra high"],
         "settings" => &[
             "Base URL",
             "Transcription",
@@ -32,6 +34,7 @@ fn check(scene: &str, dir: &Path) {
             "GM7 Mono",
             "Conference Speakerphone (not connected)",
             "Screenshot width",
+            "When asked",
         ],
         other => panic!("no expectations for {other}"),
     };

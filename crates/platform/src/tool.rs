@@ -49,11 +49,28 @@ pub fn run(command: &mut Command, input: &[u8], timeout: Duration) -> Result<Vec
     };
     let status = child.wait()?;
     if !status.success() {
-        let why = errors.join().unwrap_or_default();
+        let mut why = errors.join().unwrap_or_default();
+        if why.trim().is_empty() {
+            // Some report errors as JSON on stdout.
+            why = String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned();
+        }
         return Err(PlatformError::Unavailable(format!(
             "{name} failed ({status}): {}",
             why.trim()
         )));
     }
     Ok(bytes?)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_reported_only_on_stdout_keeps_its_reason() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"echo '{"code": "no-speech"}'; exit 4"#]);
+        let why = run(&mut command, &[], Duration::from_secs(5)).unwrap_err();
+        assert!(why.to_string().contains("\"no-speech\""), "{why}");
+    }
 }

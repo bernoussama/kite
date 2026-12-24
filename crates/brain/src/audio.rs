@@ -47,6 +47,18 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Save 16 kHz mono samples.
+    pub fn new(samples: &[f32]) -> Result<Self, AudioError> {
+        let file = tempfile::NamedTempFile::new()?;
+        write_wav_samples(BufWriter::new(file.reopen()?), samples)?;
+        Ok(Self {
+            file,
+            duration_ms: samples.len() as u64 * 1000 / u64::from(TARGET_SAMPLE_RATE),
+            rms: rms(samples),
+            samples: samples.len(),
+        })
+    }
+
     pub fn path(&self) -> &Path {
         self.file.path()
     }
@@ -310,19 +322,19 @@ impl MicRecorder {
             std::mem::take(&mut *guard)
         };
         let resampled = resample_mono(&raw, self.config.sample_rate(), TARGET_SAMPLE_RATE);
-        let level = rms(&resampled);
-        let duration_ms = resampled.len() as u64 * 1000 / u64::from(TARGET_SAMPLE_RATE);
-        let file = tempfile::NamedTempFile::new()?;
-        {
-            let handle = file.reopen()?;
-            write_wav_samples(BufWriter::new(handle), &resampled)?;
-        }
-        Ok(Recording {
-            file,
-            duration_ms,
-            rms: level,
-            samples: resampled.len(),
-        })
+        Recording::new(&resampled)
+    }
+
+    /// The 16 kHz samples that arrived since the last call. Recording goes on.
+    pub fn take(&mut self) -> Result<Vec<f32>, AudioError> {
+        let rate = self.config.sample_rate();
+        // Whole hundredths of a second, which every usual rate converts to without a remainder.
+        let step = (rate as usize / 100).max(1);
+        let mut samples = self.samples.lock().map_err(|_| AudioError::LockPoisoned)?;
+        let whole = samples.len() / step * step;
+        let raw: Vec<f32> = samples.drain(..whole).collect();
+        drop(samples);
+        Ok(resample_mono(&raw, rate, TARGET_SAMPLE_RATE))
     }
 
     pub fn record_for(&mut self, duration: Duration) -> Result<Recording, AudioError> {

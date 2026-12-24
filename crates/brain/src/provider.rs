@@ -3,7 +3,7 @@
 //! for deterministic tests.
 
 use crate::compositor::StrokeMeta;
-use crate::config::{CliTool, ProviderConfig};
+use crate::config::{CliTool, ProviderConfig, Thinking};
 pub use crate::protocol::TOOL_NAME;
 use crate::protocol::{self, AnthropicSseParser, OpenAiSseParser, ProtocolEvent};
 use base64::Engine;
@@ -58,8 +58,13 @@ pub struct TurnRequest {
     pub clean_jpeg: Vec<u8>,
     pub annotated_jpeg: Option<Vec<u8>>,
     pub stroke_meta: Vec<StrokeMeta>,
+    /// Room for the answer.
     pub max_tokens: u32,
+    pub thinking: Option<Thinking>,
 }
+
+/// Thinking counts towards the token limit, so it gets room besides the answer's.
+const THINKING_TOKENS: u32 = 16_000;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -112,7 +117,7 @@ pub fn provider_from_config(config: &ProviderConfig) -> Box<dyn LlmProvider> {
 /// The observation block sent with each turn.
 impl TurnRequest {
     /// The pictures to send with [`observation_text`], in its order, each with a file name.
-    fn pictures(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+    pub(crate) fn pictures(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         let annotated = self.annotated_jpeg.as_deref().unwrap_or_default();
         [
             ("clean.jpg", self.clean_jpeg.as_slice()),
@@ -428,13 +433,21 @@ impl OpenAiCompatProvider {
     }
 
     pub fn request_body(&self, request: &TurnRequest) -> Value {
-        json!({
+        let mut body = json!({
             "model": self.model,
             "stream": true,
-            "max_tokens": request.max_tokens,
             "messages": openai_messages(request),
             "tools": [protocol::openai_tool()],
-        })
+        });
+        if let Some(level) = request.thinking {
+            body["reasoning_effort"] = level.name().into();
+            // OpenAI's reasoning models refuse `max_tokens`.
+            let limit = request.max_tokens.saturating_add(THINKING_TOKENS);
+            body["max_completion_tokens"] = limit.into();
+        } else {
+            body["max_tokens"] = request.max_tokens.into();
+        }
+        body
     }
 
     pub fn model(&self) -> &str {
@@ -514,14 +527,20 @@ impl AnthropicProvider {
     }
 
     pub fn request_body(&self, request: &TurnRequest) -> Value {
-        json!({
+        let mut body = json!({
             "model": self.model,
-            "max_tokens": request.max_tokens,
+            // Current Claude models think even when not asked to.
+            "max_tokens": request.max_tokens.saturating_add(THINKING_TOKENS),
             "stream": true,
             "system": request.system,
             "messages": anthropic_messages(request),
             "tools": [protocol::anthropic_tool()],
-        })
+        });
+        if let Some(level) = request.thinking {
+            body["thinking"] = json!({"type": "adaptive"});
+            body["output_config"] = json!({"effort": level.name()});
+        }
+        body
     }
 
     pub fn model(&self) -> &str {
@@ -676,7 +695,27 @@ impl CliProvider {
                 }
             }
         }
-        if let Some(model) = &self.model {
+        let mut model = self.model.clone();
+        if let Some(level) = request.thinking.map(Thinking::name) {
+            match self.tool {
+                CliTool::Claude => {
+                    command.args(["--effort", level]);
+                }
+                CliTool::Codex => {
+                    command.arg("-c");
+                    command.arg(format!("model_reasoning_effort=\"{level}\""));
+                }
+                // The level is part of the model's name, replacing any level typed there.
+                CliTool::OpenCode => {
+                    let name = model.as_deref().and_then(|m| m.split('#').next());
+                    let name = name.ok_or_else(|| {
+                        ProviderError::Cli("choose an OpenCode model to set its thinking".into())
+                    })?;
+                    model = Some(format!("{name}#{level}"));
+                }
+            }
+        }
+        if let Some(model) = model {
             command.arg("--model").arg(model);
         }
         if self.tool == CliTool::Codex {
@@ -996,6 +1035,7 @@ mod tests {
                 t1: 20,
             }],
             max_tokens: 512,
+            thinking: None,
         }
     }
 
@@ -1141,6 +1181,41 @@ mod tests {
         assert!(args.contains("--standalone --agent kite") && pictures == 2);
         let config: Value = serde_json::from_str(OPENCODE_CONFIG).unwrap();
         assert_eq!(config["agent"]["kite"]["permission"], json!({"*": "deny"}));
+    }
+
+    #[test]
+    fn every_provider_is_told_how_much_to_think() {
+        let mut req = request();
+        let anthropic = AnthropicProvider::new("http://localhost:9/v1", "", "m");
+        let openai = OpenAiCompatProvider::new("http://localhost:9/v1", "", "m");
+        assert!(anthropic.request_body(&req).get("output_config").is_none());
+        assert!(openai.request_body(&req).get("reasoning_effort").is_none());
+
+        req.thinking = Some(Thinking::XHigh);
+        let body = anthropic.request_body(&req);
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        let body = openai.request_body(&req);
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["max_completion_tokens"], 512 + THINKING_TOKENS);
+
+        let args = |tool, model: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let provider = CliProvider::new(tool, model.map(Into::into));
+            let (command, _) = provider.command(&req, dir.path())?;
+            let args = command.get_args().map(|a| a.to_str().unwrap());
+            Ok::<_, ProviderError>(args.collect::<Vec<_>>().join(" "))
+        };
+        let claude = args(CliTool::Claude, None).unwrap();
+        assert!(claude.ends_with("--effort xhigh"));
+        let codex = args(CliTool::Codex, None).unwrap();
+        assert!(codex.ends_with("-c model_reasoning_effort=\"xhigh\" -"));
+        for typed in ["a/b", "a/b#low"] {
+            let opencode = args(CliTool::OpenCode, Some(typed)).unwrap();
+            assert!(opencode.ends_with("--model a/b#xhigh"));
+        }
+        assert!(args(CliTool::OpenCode, None).is_err());
     }
 
     #[test]

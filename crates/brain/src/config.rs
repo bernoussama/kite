@@ -48,6 +48,46 @@ impl CliTool {
     }
 }
 
+/// How much the model thinks before it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Thinking {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Thinking {
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+
+    /// The name every provider uses for this level.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for Thinking {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self, ConfigError> {
+        let wanted = value.trim().to_ascii_lowercase();
+        let level = Self::ALL.into_iter().find(|t| t.name() == wanted);
+        level.ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown thinking level {value:?} (expected low, medium, high, xhigh or max)"
+            ))
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderConfig {
@@ -173,11 +213,20 @@ impl Microphone {
 pub struct BrainConfig {
     #[serde(default)]
     pub provider: ProviderConfig,
+    /// None leaves it to the model.
+    #[serde(default)]
+    pub thinking: Option<Thinking>,
     #[serde(default)]
     pub stt: SttConfig,
     /// None follows the desktop's default input.
     #[serde(default)]
     pub microphone: Option<Microphone>,
+    /// Listen all the time and act on what is said, instead of only while asked to.
+    #[serde(default)]
+    pub hands_free: bool,
+    /// Keep a record of each run in the memory folder, screenshots included.
+    #[serde(default = "default_traces")]
+    pub traces: bool,
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
     #[serde(default = "default_max_tokens")]
@@ -219,8 +268,11 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             provider: ProviderConfig::default(),
+            thinking: None,
             stt: SttConfig::default(),
             microphone: None,
+            hands_free: false,
+            traces: default_traces(),
             max_turns: default_max_turns(),
             max_tokens: default_max_tokens(),
             image_max_width: default_image_max_width(),
@@ -229,6 +281,10 @@ impl Default for BrainConfig {
             hotkeys: HotkeyConfig::default(),
         }
     }
+}
+
+fn default_traces() -> bool {
+    true
 }
 
 fn default_max_turns() -> usize {
@@ -449,6 +505,9 @@ impl BrainConfig {
         if let Some(dir) = lookup("KITE_MEMORY_DIR") {
             self.memory_dir = PathBuf::from(dir);
         }
+        if let Some(value) = lookup("KITE_THINKING") {
+            self.thinking = Some(value.parse()?);
+        }
         if let Some(value) = lookup("KITE_MAX_TURNS") {
             self.max_turns = parse_number("KITE_MAX_TURNS", &value)?;
             if self.max_turns == 0 {
@@ -475,6 +534,12 @@ impl BrainConfig {
         }
         if let Some(value) = lookup("KITE_HEADLESS_DENY_CONFIRM") {
             self.headless_deny_confirm = parse_bool("KITE_HEADLESS_DENY_CONFIRM", &value)?;
+        }
+        if let Some(value) = lookup("KITE_HANDS_FREE") {
+            self.hands_free = parse_bool("KITE_HANDS_FREE", &value)?;
+        }
+        if let Some(value) = lookup("KITE_TRACES") {
+            self.traces = parse_bool("KITE_TRACES", &value)?;
         }
 
         self.apply_stt_env(lookup);

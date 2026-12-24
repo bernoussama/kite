@@ -55,6 +55,7 @@ cargo run -p kite -- run --mode background --pid 1234 --text "fill the form"
 cargo run -p kite -- run --mode drive --text "open settings" --allow-confirm
 cargo run -p kite -- run --mode drive --audio recording.wav --provider openai-compat \
   --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b
+cargo run -p kite -- traces                      # how each model does, and what goes wrong
 cargo run -p kite -- stop                        # stop every running Kite
 ```
 
@@ -63,6 +64,10 @@ cargo run -p kite -- stop                        # stop every running Kite
 Use Settings in the overlay, or edit the file:
 
 ```toml
+hands_free = false                      # true: always listen
+traces = true                           # false: keep no record of runs
+thinking = "low"                        # or "medium", "high", "xhigh", "max"; leave out for the model's default
+
 [provider]
 type = "openai_compat"                  # or "anthropic", "cli"
 base_url = "http://127.0.0.1:11434/v1"
@@ -81,7 +86,8 @@ open = "Super+Alt+A"
 ```
 
 Configuration lives in `~/.config/kite/config.toml` (or `config.json`) and can be overridden with
-`KITE_PROVIDER`, `KITE_BASE_URL`, `KITE_MODEL`, `KITE_STT`, `KITE_MEMORY_DIR` and friends. Markdown
+`KITE_PROVIDER`, `KITE_BASE_URL`, `KITE_MODEL`, `KITE_THINKING`, `KITE_HANDS_FREE`, `KITE_TRACES`,
+`KITE_STT`, `KITE_MEMORY_DIR` and friends. Markdown
 memory files (`user.md`, `instructions.md`, `memory.md`) and `history.jsonl` timings live in
 `~/.config/kite/memory`. Providers: OpenAI-compatible (OpenAI, OpenRouter, Ollama, DeepSeek,
 CLIProxyAPI), Anthropic, and the Claude Code, Codex and OpenCode CLIs. STT: local `hex` (Parakeet) or any
@@ -107,6 +113,8 @@ unless you pick one) and in its read-only sandbox.
 - OpenCode saves every session, so Kite deletes its own after each turn. Traces of a screenshot can stay in
   unused space of OpenCode's database file until it is overwritten.
 - Claude Code cannot list its models, so Kite offers the aliases for the latest ones.
+- Not every model has every thinking level. OpenCode and most APIs refuse one a model lacks. OpenCode needs a chosen model
+  to set a level; for a level of its own, leave Thinking on Default and type `provider/model#level` as the model.
 
 ### Speech
 
@@ -114,6 +122,16 @@ Kite records from the desktop's default microphone, or from the one chosen under
 A chosen microphone that is unplugged is reported, never swapped for another. `kite doctor` shows which
 one would be used, without recording. If Kite "heard nothing", check whether that microphone is muted;
 Kite does not change your audio settings.
+
+What Kite heard is shown in every mode: in the bar, over the folded orb for a few seconds, and in the log.
+
+**Hands-free:** set Listen to Always in Settings and just talk. A small voice detector on this machine watches
+the microphone, and only speech is transcribed; silence and typing are dropped. One second of silence ends a
+sentence and runs it. Say "stop" to end a run; anything else you say during a run is shown but not acted on. The
+microphone button pauses and resumes listening.
+
+Hands-free acts on anyone it hears, a video or a colleague included, and each request sends a picture of the
+screen to your model. Guide is a safer mode for it than Drive.
 
 On Linux, microphones come from PulseAudio or PipeWire's `pipewire-pulse`. Without either, Kite uses ALSA
 and lists one entry per sound card.
@@ -127,10 +145,20 @@ Each turn sends a picture of **the whole display** to the provider you configure
 of the focused window blacked out. Other windows, terminals and secrets shown as plain text are not
 hidden. The default provider is a local server, so nothing leaves the machine until you change it.
 
+## Traces
+
+Kite keeps a record of each run on this machine, in `traces` inside the memory folder: what you asked, the pictures
+and controls the model was given, each action, each refusal and how the run ended. `kite traces` sums them up per
+model and lists the most common problems and the latest runs that did not finish.
+
+Traces are never uploaded. Text the model types is only counted, but the pictures show whatever was on your
+screen. Nothing deletes old traces: remove the folder when you like, or turn Traces off in Settings.
+
 ## Not tested yet
 
 - Kite ran on isolated Hyprland 0.57.2 and labwc, not on a daily desktop: several or scaled displays,
   physical mouse and keyboard takeover and real models are untested in the overlay.
 - Recording was tested with virtual PipeWire microphones, not with a real one.
+- Hands-free was tested with synthetic voices over typing and noise, not with a real voice in a real room.
 - Displays plugged in while Kite runs get no overlay until it restarts.
 - macOS and Windows backends are stubs. Portal sessions are not implemented.

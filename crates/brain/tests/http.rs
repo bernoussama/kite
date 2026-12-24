@@ -99,6 +99,7 @@ fn turn_request() -> TurnRequest {
         annotated_jpeg: None,
         stroke_meta: Vec::new(),
         max_tokens: 256,
+        thinking: None,
     }
 }
 

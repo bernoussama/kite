@@ -43,8 +43,8 @@ flowchart LR
 
 | Subsystem | Key files | Responsibility |
 |---|---|---|
-| CLI | `crates/app/src/main.rs` | `doctor`, `dry-run`, `run` (4 modes, text/bundle/audio, provider/STT flags, `--fake`), `stop`; no command means `gui` |
-| Application | `crates/app/src/{gui,stop,voice}.rs` | Intent loop, one thread per run, hotkeys, capture without Kite, annotation import; Stop/Cancel as a `StopMonitor`; push-to-talk recorder |
+| CLI | `crates/app/src/main.rs` | `doctor`, `dry-run`, `run` (4 modes, text/bundle/audio, provider/STT flags, `--fake`), `traces`, `stop`; no command means `gui` |
+| Application | `crates/app/src/{gui,stop,voice}.rs` | Intent loop, one thread per run, hotkeys, capture without Kite, annotation import; Stop/Cancel as a `StopMonitor`; push-to-talk and hands-free microphone thread |
 | Global hotkeys | `crates/platform/src/hotkeys.rs`, `src/linux/hotkeys.rs`, `protocols/xx-hotkey-v1.xml` | Chord parsing; Hyprland's `xx_hotkey_manager_v1` on its own connection |
 | Core types | `crates/core/src/{action,coords,os}.rs` | `AgentAction`/`Target`/`OverlayCmd`, normalised/global/display coordinates, OS traits (`ScreenCapture`, `Accessibility`, `InputInjector`, `StopMonitor`, `SttProvider`) and `Platform` |
 | ScreenGraph | `crates/core/src/screen_graph.rs` | Snapshot tying window identity, display, redacted `AxTree` and 32×32 tile hashes into one coherent view |
@@ -54,11 +54,12 @@ flowchart LR
 | Fakes | `crates/core/src/fakes.rs` | Deterministic fake desktop/backend for offline tests and `--fake` |
 | Brain config | `crates/brain/src/config.rs` | `BrainConfig` from `~/.config/kite/config.{toml,json}` plus `KITE_*` env overrides; `save_changes` writes only changed keys |
 | AgentRunner | `crates/brain/src/runner.rs` | Observe → compose → provider stream → `Session::step`/`confirm` loop; refusal/staleness feedback, stall cap, `RunEvent`s, timings |
-| Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex`/`opencode` CLIs and their model lists, scripted fake |
+| Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex`/`opencode` CLIs and their model lists, scripted fake. `TurnRequest::thinking` becomes each one's own effort setting |
 | Protocol | `crates/brain/src/protocol.rs` | `emit_actions` tool schema; incremental SSE/tool-call parsing and non-streaming fallback |
 | Memory | `crates/brain/src/memory.rs` | Bounded Markdown memory into the system prompt; append-only `history.jsonl` timings |
+| Traces | `crates/brain/src/trace.rs` | One private folder per run (`trace.jsonl` plus the pictures sent); `report` behind `kite traces` |
 | Compositor | `crates/brain/src/compositor.rs` | Scaled clean JPEG plus optional annotated JPEG with numbered stroke polylines and normalised metadata |
-| Audio / STT | `crates/brain/src/audio.rs`, `crates/platform/src/stt.rs` | Microphone list and choice (PulseAudio, else ALSA), capture/resample/WAV helpers, speech RMS check, OpenAI-compatible transcription, local `hex transcribe --json` |
+| Audio / STT | `crates/brain/src/{audio,utterance}.rs`, `crates/platform/src/stt.rs` | Microphone list and choice (PulseAudio, else ALSA), capture/resample/WAV helpers, speech RMS check, `Utterances` (voice detector that cuts a stream into sentences), OpenAI-compatible transcription, local `hex transcribe --json` |
 | Platform dispatch | `crates/platform/src/lib.rs`, `src/{stt,tool,unsupported}.rs` | Selects OS module; shared tool lookup, Hex STT and unsupported stubs |
 | Linux backend | `crates/platform/src/linux/mod.rs` | Probes Wayland globals, Hyprland, AT-SPI and portals; chooses Hyprland / Wlroots / Portal / None; assembles `Platform` and `doctor` checks |
 | Hyprland + capture | `crates/platform/src/linux/hyprland.rs`, `wayland.rs` | Displays/windows via `hyprctl`, pixels via `grim`; probe globals, Wayland sessions |
@@ -106,6 +107,8 @@ flowchart LR
 - **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`); `confirm()` re-runs every check. Headless runs deny confirmation unless `--allow-confirm`. The typed-text buffer joins text across actions (`su` + `do` is judged as `sudo`).
 - **Stop channels.** Stop file fires on any change since arming; symlinks refused. Physical input from `/dev/input` stops Drive, so `ydotool` must never be used. Virtual Wayland input does not appear in `/dev/input`.
 - **Microphone.** `BrainConfig::microphone` is a stable `host:device` id plus the name to show; `None` resolves the server's default source at each recording. A missing choice fails by name instead of falling back. Never test a device with cpal's `supports_input()`: it is false for ALSA's working default. Streams ask PulseAudio for 20 ms chunks, because its defaults start 2s late and drop up to 0.7s at the end. Listing asks the sound server, and a CLI for its models, so the GUI does each on its own thread (`UserIntent::FindChoices` → `UiMsg::Microphones`, `UiMsg::Models`).
+- **Hands-free.** With `hands_free` the voice thread keeps the microphone open and drains it every 50 ms; only what `Utterances` calls speech reaches the STT provider. `UiState::overhear` runs the words without touching the typed prompt. During a run they are only shown, except "stop"/"cancel".
+- **Traces stay local and hold no typed text.** `type_text` is recorded as a character count, as in the log. The pictures and controls are what the model got. A trace that cannot be written never fails a run. Nothing prunes them.
 - **Keyboard.** Fixed US XKB keymap via `zwp_virtual_keyboard_v1`; `wtype` only for characters or keys that keymap lacks, fed over stdin.
 - **Tile history.** `Session` keeps one `TileGrid` per display across snapshots so revision numbers and dirty rects stay meaningful.
 - **Provider abstraction.** One `LlmProvider` trait with a streaming iterator of `Result<AgentAction, ProviderError>`; CLI providers get the prompt on stdin and the screenshots as attachments, run in an empty folder with their own tools off (see DECISIONS.md), and the parser supports non-streaming JSON responses as fallback.

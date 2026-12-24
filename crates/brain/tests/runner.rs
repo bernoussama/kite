@@ -4,6 +4,7 @@ use kite_brain::config::BrainConfig;
 use kite_brain::memory::{CommandTiming, history_path};
 use kite_brain::provider::ScriptedFakeProvider;
 use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent, RunOutcome, RunSummary};
+use kite_brain::trace;
 use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
 use kite_core::fakes::{
     self, APP, DELETE, EMAIL, FAKE_SECRET, FakeAccessibility, FakeInputInjector, FakeScreenCapture,
@@ -100,6 +101,36 @@ fn last_timing(rig: &Rig) -> CommandTiming {
     let text = std::fs::read_to_string(history_path(rig.memory.path())).unwrap();
     let line = text.lines().last().unwrap();
     serde_json::from_str(line).unwrap()
+}
+
+#[test]
+fn a_run_leaves_a_trace_without_typed_text_and_shows_up_in_the_report() {
+    let mut rig = Rig::new(SafetyGate::guide());
+    let typed = AgentAction::TypeText {
+        text: "hunter2".into(),
+    };
+    let provider = ScriptedFakeProvider::new(vec![vec![typed.clone()], vec![done("ok")]]);
+    let config = rig.config();
+    let asked = request("click save", RunMode::Guide);
+    run(&mut rig, config.clone(), &provider, asked.clone());
+
+    let dir = trace::traces_dir(rig.memory.path());
+    let folder = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    let steps = std::fs::read_to_string(folder.path().join("trace.jsonl")).unwrap();
+    assert!(steps.contains("click save") && steps.contains("type_text(7 chars)"));
+    assert!(!steps.contains("hunter2"));
+    let files = std::fs::read_dir(folder.path()).unwrap().count();
+    assert_eq!(files, 3, "the steps and a picture for each turn");
+    let report = trace::report(&dir).unwrap();
+    assert!(report.contains("100%") && report.contains("Guide mode does not permit"));
+
+    let off = BrainConfig {
+        traces: false,
+        ..config
+    };
+    let provider = ScriptedFakeProvider::new(vec![vec![done("ok")]]);
+    run(&mut rig, off, &provider, asked);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 #[test]

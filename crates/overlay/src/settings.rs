@@ -4,7 +4,7 @@ use crate::draft::{Field, ProviderKind, SettingsDraft, SttKind};
 use crate::state::UiMsg;
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
-use kite_brain::config::{CliTool, Microphone};
+use kite_brain::config::{CliTool, Microphone, Thinking};
 use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 pub const WINDOW: (f32, f32) = (640.0, 640.0);
@@ -68,7 +68,11 @@ pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
                 .child(field(s, Field::MaxTurns, "Maximum turns"))
                 .child(field(s, Field::ImageMaxWidth, "Screenshot width")),
         )
-        .child(section("Memory").child(field(s, Field::MemoryDir, "Folder")));
+        .child(
+            section("Memory")
+                .child(field(s, Field::MemoryDir, "Folder"))
+                .child(labelled("Traces", traces(s))),
+        );
     let footer = row()
         .w_full()
         .px(24.0)
@@ -137,11 +141,29 @@ fn model(s: &SettingsView) -> Vec<El> {
     if let Some(tool) = s.draft.provider().cli() {
         rows.push(labelled("", models(s, tool)));
     }
+    rows.push(labelled("Thinking", thinking(s)));
     if s.draft.shows(Field::BaseUrl) {
         rows.push(field(s, Field::BaseUrl, "Base URL"));
         rows.push(field(s, Field::KeyEnv, "API key variable"));
     }
     rows
+}
+
+fn thinking(s: &SettingsView) -> El {
+    let levels = std::iter::once(None).chain(Thinking::ALL.map(Some));
+    let options = levels.map(|level| {
+        let (key, label) = match level {
+            None => ("thinking-default", "Default"),
+            Some(Thinking::Low) => ("thinking-low", "Low"),
+            Some(Thinking::Medium) => ("thinking-medium", "Medium"),
+            Some(Thinking::High) => ("thinking-high", "High"),
+            Some(Thinking::XHigh) => ("thinking-xhigh", "Extra high"),
+            Some(Thinking::Max) => ("thinking-max", "Max"),
+        };
+        theme::choice(key, label, level == s.draft.thinking, true)
+            .on_press(move |s: &mut SettingsView| s.draft.thinking = level)
+    });
+    theme::choices("Thinking", options).shrink().flex_wrap()
 }
 
 /// The CLI's models that match what is typed in the field above. Choosing one fills it in.
@@ -207,9 +229,49 @@ fn speech(s: &SettingsView) -> Vec<El> {
         rows.push(field(s, Field::SttKeyEnv, "API key variable"));
     }
     if s.draft.stt() != SttKind::Disabled {
+        rows.push(labelled("Listen", listen(s)));
         rows.push(labelled("Microphone", microphone(s)));
     }
     rows
+}
+
+fn listen(s: &SettingsView) -> El {
+    let options = [
+        ("listen-held", "When asked", false),
+        ("listen-always", "Always", true),
+    ];
+    let options = options.map(|(key, label, on)| {
+        theme::choice(key, label, on == s.draft.hands_free, true)
+            .on_press(move |s: &mut SettingsView| s.draft.hands_free = on)
+    });
+    let about = if s.draft.hands_free {
+        "Everything said near the microphone runs. Say stop to end a run"
+    } else {
+        "Hold the hotkey, or press the microphone button"
+    };
+    explained(theme::choices("Listen", options), about)
+}
+
+fn traces(s: &SettingsView) -> El {
+    let options = [("traces-on", "Keep", true), ("traces-off", "Off", false)];
+    let options = options.map(|(key, label, on)| {
+        theme::choice(key, label, on == s.draft.traces, true)
+            .on_press(move |s: &mut SettingsView| s.draft.traces = on)
+    });
+    explained(
+        theme::choices("Traces", options),
+        "Every run's screenshots and steps, only on this computer",
+    )
+}
+
+fn explained(control: El, about: &'static str) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .items_start()
+        .child(control)
+        .child(text(about).font(theme::SMALL).color(MUTED).wrap())
 }
 
 fn microphone(s: &SettingsView) -> El {

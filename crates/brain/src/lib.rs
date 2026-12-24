@@ -10,3 +10,5 @@ pub mod memory;
 pub mod protocol;
 pub mod provider;
 pub mod runner;
+pub mod trace;
+pub mod utterance;
