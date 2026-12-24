@@ -11,6 +11,9 @@ use std::time::Duration;
 /// Loading the model from cold takes over ten seconds.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Hex fails with this code when a recording has no words.
+const NO_SPEECH: &str = "\"no-speech\"";
+
 pub struct HexStt;
 
 impl SttProvider for HexStt {
@@ -19,7 +22,11 @@ impl SttProvider for HexStt {
         let audio = std::path::absolute(audio)?;
         let mut command = Command::new("hex");
         command.arg("transcribe").arg(audio).arg("--json");
-        parse_reply(&tool::run(&mut command, &[], TIMEOUT)?)
+        match tool::run(&mut command, &[], TIMEOUT) {
+            Ok(reply) => parse_reply(&reply),
+            Err(e) if e.to_string().contains(NO_SPEECH) => Ok(String::new()),
+            Err(e) => Err(e),
+        }
     }
 }
 

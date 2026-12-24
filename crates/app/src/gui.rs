@@ -22,7 +22,7 @@ use kite_platform::hotkeys::{Chord, HotkeyEvent, Hotkeys};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -82,6 +82,7 @@ impl Kite {
     /// Nothing here may block: Stop and Cancel arrive through the same queue.
     fn serve(mut self, intents: Receiver<UserIntent>) {
         let voice = voice::start(self.ui.clone());
+        self.listen_always(&voice, false);
         for intent in intents {
             match intent {
                 UserIntent::Run { request, display } => {
@@ -98,6 +99,7 @@ impl Kite {
                         Listen::Stop
                     });
                 }
+                UserIntent::HandsFree(_) => self.listen_always(&voice, true),
                 UserIntent::FindChoices(cli) => {
                     if let Some(tool) = cli {
                         let ui = self.ui.clone();
@@ -112,10 +114,25 @@ impl Kite {
                         ui.dispatch(UiMsg::Microphones(found));
                     });
                 }
-                UserIntent::SaveSettings(config) => self.save(*config),
+                UserIntent::SaveSettings(config) => {
+                    let was_on = self.config.hands_free;
+                    self.save(*config);
+                    // Also for another microphone or engine.
+                    self.listen_always(&voice, was_on);
+                }
                 UserIntent::Import(package) => import(&self.ui, &self.displays, &package),
                 UserIntent::Quit => self.ui.quit(),
             }
+        }
+    }
+
+    /// Listen all the time, or no longer, as the overlay shows. `was_on`: it may be on now.
+    fn listen_always(&self, voice: &Sender<Listen>, was_on: bool) {
+        if self.ui.read(|ui| ui.hud.hands_free) {
+            let (stt, microphone) = (self.config.stt.clone(), self.config.microphone.clone());
+            let _ = voice.send(Listen::Always(stt, microphone));
+        } else if was_on {
+            let _ = voice.send(Listen::Never);
         }
     }
 
@@ -293,6 +310,8 @@ impl Run {
         // The user is here to see the countdown and cancel it.
         let config = BrainConfig {
             headless_deny_confirm: false,
+            // The fake desktop would spoil the numbers of `kite traces`.
+            traces: self.config.traces && !self.fake,
             ..self.config.clone()
         };
         let mut session = Session::new(platform, gate).on_display(self.display.clone());

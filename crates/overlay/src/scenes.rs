@@ -15,9 +15,11 @@ use kite_core::screen_graph::{AxNode, AxTree, Frame, ScreenSnapshot, TileGrid};
 use rune::{App, AppSpec, Color, Cx, El, col, el, text};
 use std::sync::Arc;
 
-pub const SCENES: [&str; 6] = [
+pub const SCENES: [&str; 8] = [
     "hud-bar",
     "hud-orb",
+    "hud-heard",
+    "hud-orb-heard",
     "guide-and-ink",
     "countdown",
     "settings",
@@ -49,6 +51,13 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
         }
         "hud-orb" => {
             hub.dispatch(UiMsg::SetForm(HudForm::Orb));
+            hud_app(hub).args(flags.to_vec()).try_run()
+        }
+        "hud-heard" | "hud-orb-heard" => {
+            hub.change(heard);
+            if scene == "hud-orb-heard" {
+                hub.dispatch(UiMsg::SetForm(HudForm::Orb));
+            }
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "countdown" => {
@@ -148,6 +157,16 @@ fn bar(ui: &mut UiState) {
     ui.update(UiMsg::TogglePen);
     draw(ui, vec![[100.0, 100.0], [300.0, 100.0]]);
     ui.update(UiMsg::SetPrompt("Now turn on two-factor sign-in".into()));
+}
+
+/// Hands-free, at work on what was just said.
+fn heard(ui: &mut UiState) {
+    let mut draft = ui.settings.clone();
+    draft.hands_free = true;
+    ui.update(UiMsg::SaveSettings(Box::new(draft)));
+    let words = "Open the settings and show me where to turn on two-factor sign-in";
+    ui.update(UiMsg::Heard(Ok(words.into())));
+    ui.apply_run_event(&RunEvent::Thinking);
 }
 
 fn countdown(ui: &mut UiState) {

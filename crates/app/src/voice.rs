@@ -1,45 +1,121 @@
-//! Push-to-talk: record while asked to, then turn the recording into words.
+//! Speech into words: a recording while asked to listen, or each utterance when hands-free.
 
 use crate::stt_provider;
-use kite_brain::audio::{DEFAULT_SPEECH_RMS, MicRecorder};
+use kite_brain::audio::{DEFAULT_SPEECH_RMS, MicRecorder, Recording};
 use kite_brain::config::{BrainConfig, Microphone, SttConfig};
+use kite_brain::utterance::Utterances;
 use kite_core::os::{Check, Status};
 use kite_overlay::{OverlayController, UiMsg};
 use std::error::Error;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// How often hands-free listening looks at what the microphone heard.
+const LOOK: Duration = Duration::from_millis(50);
+/// A microphone that works always sends sound, silence included.
+const DEAD_AFTER: Duration = Duration::from_secs(5);
 
 pub enum Listen {
     Start(SttConfig, Option<Microphone>),
     Stop,
+    /// Transcribe whatever is said, until [`Listen::Never`].
+    Always(SttConfig, Option<Microphone>),
+    Never,
 }
 
-/// The microphone stream cannot change threads, so one thread owns it. It opens only on
-/// [`Listen::Start`].
+enum State {
+    Idle,
+    Asked(Box<MicRecorder>, SttConfig),
+    Always(Box<HandsFree>),
+}
+
+/// The microphone stream cannot change threads, so one thread owns it. It is open only while
+/// asked to listen.
 pub fn start(ui: OverlayController) -> Sender<Listen> {
     let (commands, receiver) = channel();
     std::thread::spawn(move || {
-        let mut recording = None;
-        for command in receiver {
-            let words = match command {
-                Listen::Start(stt, microphone) => match record(&stt, microphone.as_ref()) {
-                    Ok(recorder) => {
-                        recording = Some((recorder, stt));
+        let mut state = State::Idle;
+        loop {
+            let command = match &mut state {
+                State::Always(listening) => match receiver.recv_timeout(LOOK) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Err(e) = listening.look(&ui) {
+                            state = State::Idle;
+                            ui.dispatch(UiMsg::VoiceFailed(e.to_string()));
+                        }
                         continue;
                     }
-                    Err(e) => Err(e),
+                    other => other.ok(),
                 },
-                Listen::Stop => match recording.take() {
-                    Some((recorder, stt)) => transcribe(recorder, &stt),
-                    None => continue, // It never started, and that was reported.
+                _ => receiver.recv().ok(),
+            };
+            let Some(command) = command else { return };
+            let result = match command {
+                Listen::Start(stt, microphone) => record(&stt, microphone.as_ref())
+                    .map(|r| state = State::Asked(Box::new(r), stt)),
+                Listen::Always(stt, microphone) => {
+                    // Let go of the microphone first: some allow only one stream.
+                    state = State::Idle;
+                    record(&stt, microphone.as_ref())
+                        .map(|r| state = State::Always(Box::new(HandsFree::new(r, stt))))
+                }
+                Listen::Never => {
+                    state = State::Idle;
+                    Ok(())
+                }
+                Listen::Stop => match std::mem::replace(&mut state, State::Idle) {
+                    State::Asked(recorder, stt) => transcribe(*recorder, &stt)
+                        .map(|words| ui.dispatch(UiMsg::Transcript(words))),
+                    // It never started, and that was reported.
+                    other => {
+                        state = other;
+                        Ok(())
+                    }
                 },
             };
-            ui.dispatch(match words {
-                Ok(words) => UiMsg::Transcript(words),
-                Err(e) => UiMsg::VoiceFailed(e.to_string()),
-            });
+            if let Err(e) = result {
+                ui.dispatch(UiMsg::VoiceFailed(e.to_string()));
+            }
         }
     });
     commands
+}
+
+struct HandsFree {
+    recorder: MicRecorder,
+    stt: SttConfig,
+    utterances: Utterances,
+    last_sound: Instant,
+}
+
+impl HandsFree {
+    fn new(recorder: MicRecorder, stt: SttConfig) -> Self {
+        Self {
+            recorder,
+            stt,
+            utterances: Utterances::default(),
+            last_sound: Instant::now(),
+        }
+    }
+
+    /// Transcribe what was said since the last look. The microphone keeps recording meanwhile.
+    fn look(&mut self, ui: &OverlayController) -> Result<(), Box<dyn Error>> {
+        let sound = self.recorder.take()?;
+        if !sound.is_empty() {
+            self.last_sound = Instant::now();
+        } else if self.last_sound.elapsed() > DEAD_AFTER {
+            return Err(format!("{} stopped sending sound", self.recorder.name()).into());
+        }
+        for speech in self.utterances.push(&sound) {
+            ui.dispatch(UiMsg::Spoke);
+            let recording = Recording::new(&speech)?;
+            let words = stt_provider(&self.stt).transcribe(recording.path());
+            ui.dispatch(UiMsg::Heard(words.map_err(|e| e.to_string())));
+            // However long that took, the microphone was not asked.
+            self.last_sound = Instant::now();
+        }
+        Ok(())
+    }
 }
 
 fn record(stt: &SttConfig, microphone: Option<&Microphone>) -> Result<MicRecorder, Box<dyn Error>> {

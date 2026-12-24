@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 cpal = { version = "0.18", features = ["pulseaudio"] }
+earshot = "1.2.2"
 hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 kite-core.workspace = true

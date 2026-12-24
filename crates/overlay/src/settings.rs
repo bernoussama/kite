@@ -68,7 +68,11 @@ pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
                 .child(field(s, Field::MaxTurns, "Maximum turns"))
                 .child(field(s, Field::ImageMaxWidth, "Screenshot width")),
         )
-        .child(section("Memory").child(field(s, Field::MemoryDir, "Folder")));
+        .child(
+            section("Memory")
+                .child(field(s, Field::MemoryDir, "Folder"))
+                .child(labelled("Traces", traces(s))),
+        );
     let footer = row()
         .w_full()
         .px(24.0)
@@ -225,9 +229,49 @@ fn speech(s: &SettingsView) -> Vec<El> {
         rows.push(field(s, Field::SttKeyEnv, "API key variable"));
     }
     if s.draft.stt() != SttKind::Disabled {
+        rows.push(labelled("Listen", listen(s)));
         rows.push(labelled("Microphone", microphone(s)));
     }
     rows
+}
+
+fn listen(s: &SettingsView) -> El {
+    let options = [
+        ("listen-held", "When asked", false),
+        ("listen-always", "Always", true),
+    ];
+    let options = options.map(|(key, label, on)| {
+        theme::choice(key, label, on == s.draft.hands_free, true)
+            .on_press(move |s: &mut SettingsView| s.draft.hands_free = on)
+    });
+    let about = if s.draft.hands_free {
+        "Everything said near the microphone runs. Say stop to end a run"
+    } else {
+        "Hold the hotkey, or press the microphone button"
+    };
+    explained(theme::choices("Listen", options), about)
+}
+
+fn traces(s: &SettingsView) -> El {
+    let options = [("traces-on", "Keep", true), ("traces-off", "Off", false)];
+    let options = options.map(|(key, label, on)| {
+        theme::choice(key, label, on == s.draft.traces, true)
+            .on_press(move |s: &mut SettingsView| s.draft.traces = on)
+    });
+    explained(
+        theme::choices("Traces", options),
+        "Every run's screenshots and steps, only on this computer",
+    )
+}
+
+fn explained(control: El, about: &'static str) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .items_start()
+        .child(control)
+        .child(text(about).font(theme::SMALL).color(MUTED).wrap())
 }
 
 fn microphone(s: &SettingsView) -> El {

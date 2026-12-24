@@ -6,6 +6,7 @@ use crate::compositor::{self, CompositorError};
 use crate::config::BrainConfig;
 use crate::memory::{self, CommandTiming};
 use crate::provider::{HistoryTurn, LlmProvider, ProviderError, TurnRequest};
+use crate::trace::Trace;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
 use kite_core::os::{PlatformError, StopChannel};
@@ -128,6 +129,11 @@ impl AgentRunner {
         mut on_event: impl FnMut(RunEvent),
     ) -> Result<RunSummary, BrainError> {
         let started = Instant::now();
+        let trace = Trace::start(&self.config, &req);
+        let mut on_event = |event: RunEvent| {
+            trace.event(&event);
+            on_event(event);
+        };
         let system = memory::system_prompt(&self.config.memory_dir, &base_instructions(req.mode));
         let mut history = vec![HistoryTurn::user(initial_user_text(&req))];
         let mut turns = 0usize;
@@ -151,6 +157,7 @@ impl AgentRunner {
                 Err(err) => {
                     on_event(RunEvent::Error(err.to_string()));
                     let _ = finish_timing(
+                        &trace,
                         &self.config,
                         self.stt_ms,
                         first_action_ms,
@@ -171,6 +178,7 @@ impl AgentRunner {
                 Err(err) => {
                     on_event(RunEvent::Error(err.to_string()));
                     let _ = finish_timing(
+                        &trace,
                         &self.config,
                         self.stt_ms,
                         first_action_ms,
@@ -193,12 +201,14 @@ impl AgentRunner {
                 thinking: self.config.thinking,
             };
 
+            trace.turn(&request);
             on_event(RunEvent::Thinking);
             let stream = match self.provider.stream_turn(&request) {
                 Ok(stream) => stream,
                 Err(err) => {
                     on_event(RunEvent::Error(err.to_string()));
                     let _ = finish_timing(
+                        &trace,
                         &self.config,
                         self.stt_ms,
                         first_action_ms,
@@ -309,6 +319,7 @@ impl AgentRunner {
                     Err(err) => {
                         on_event(RunEvent::Error(err.to_string()));
                         let _ = finish_timing(
+                            &trace,
                             &self.config,
                             self.stt_ms,
                             first_action_ms,
@@ -382,6 +393,7 @@ impl AgentRunner {
             }
         };
         let total_ms = match finish_timing(
+            &trace,
             &self.config,
             self.stt_ms,
             first_action_ms,
@@ -599,7 +611,7 @@ fn describe_goal_action(action: &AgentAction) -> String {
     }
 }
 
-fn describe_action(action: &AgentAction) -> String {
+pub(crate) fn describe_action(action: &AgentAction) -> String {
     describe_goal_action(action)
 }
 
@@ -673,6 +685,7 @@ pub fn summarize_ax(seen: &ScreenSnapshot) -> String {
 }
 
 fn finish_timing(
+    trace: &Trace,
     config: &BrainConfig,
     stt_ms: u64,
     first_action_ms: Option<u64>,
@@ -680,6 +693,7 @@ fn finish_timing(
     started: Instant,
     outcome: &str,
 ) -> Result<u64, BrainError> {
+    trace.end(outcome);
     let total_ms = started.elapsed().as_millis() as u64;
     let timing = CommandTiming {
         stt_ms,

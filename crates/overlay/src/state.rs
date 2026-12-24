@@ -29,6 +29,8 @@ pub enum HudForm {
 pub enum Tone {
     #[default]
     Normal,
+    /// What the user asked or said.
+    You,
     Error,
 }
 
@@ -45,6 +47,14 @@ pub enum Voice {
     Listening,
     /// Recording is over and its words are on their way.
     Transcribing,
+}
+
+/// The last words recognised from speech.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// Tells one from the next, so each is shown for its own time.
+    pub id: u64,
+    pub words: String,
 }
 
 /// A destructive action waiting out its countdown.
@@ -66,6 +76,9 @@ pub struct HudState {
     pub prompt: String,
     pub pen_active: bool,
     pub voice: Voice,
+    /// Listening all the time. What is said runs without touching anything.
+    pub hands_free: bool,
+    pub heard: Heard,
     /// From Run until the application reports the end with [`UiState::end_run`].
     pub running: bool,
     pub status: LogEntry,
@@ -82,6 +95,8 @@ impl Default for HudState {
             prompt: String::new(),
             pen_active: false,
             voice: Voice::Off,
+            hands_free: false,
+            heard: Heard::default(),
             running: false,
             status: LogEntry {
                 tone: Tone::Normal,
@@ -139,6 +154,10 @@ pub enum UiMsg {
     Transcript(String),
     /// Listening is over without any words, and why.
     VoiceFailed(String),
+    /// Hands-free: someone spoke, and the words are on their way.
+    Spoke,
+    /// Hands-free: the words, or why there are none. Listening goes on.
+    Heard(Result<String, String>),
     TogglePen,
     StrokeDrawn {
         display: String,
@@ -186,6 +205,8 @@ pub enum UserIntent {
     Stop,
     /// Start or stop listening.
     Voice(bool),
+    /// Start or stop listening all the time.
+    HandsFree(bool),
     CancelCountdown,
     /// Read a `.hexannotation` package and answer with [`UiMsg::Imported`].
     Import(PathBuf),
@@ -200,8 +221,10 @@ pub enum UserIntent {
 
 impl UiState {
     pub fn new(settings: SettingsDraft) -> Self {
+        let mut hud = HudState::default();
+        hud.set_hands_free(settings.listens_always());
         Self {
-            hud: HudState::default(),
+            hud,
             scene: OverlayScene::default(),
             settings,
             settings_open: false,
@@ -232,23 +255,46 @@ impl UiState {
             UiMsg::SetMode(mode) => hud.mode = mode,
             UiMsg::SetPrompt(prompt) => hud.prompt = prompt,
             UiMsg::ToggleLog => hud.log_open = !hud.log_open,
+            UiMsg::ToggleVoice
+                if hud.hands_free
+                    || (hud.voice == Voice::Off && self.settings.listens_always()) =>
+            {
+                let on = !hud.hands_free;
+                hud.set_hands_free(on);
+                self.set_status(Tone::Normal, if on { "Listening" } else { "Not listening" });
+                return Some(UserIntent::HandsFree(on));
+            }
             UiMsg::ToggleVoice => return self.listen(self.hud.voice == Voice::Off),
+            UiMsg::HoldVoice(_) if hud.hands_free => {}
             UiMsg::HoldVoice(held) => return self.listen(held),
             UiMsg::Transcript(words) => {
                 hud.voice = Voice::Off;
                 hud.add_words(&words);
                 self.set_status(Tone::Normal, "");
-                if !words.trim().is_empty() {
-                    return self.submit();
+                if words.trim().is_empty() {
+                    return None;
                 }
+                self.hear(&words);
+                let run = self.submit();
+                if run.is_none() {
+                    self.log(Tone::You, words.trim());
+                }
+                return run;
             }
             UiMsg::VoiceFailed(why) => {
-                hud.voice = Voice::Off;
-                // The status line is too short to say what to do about it.
-                hud.log_open = true;
-                self.log(Tone::Error, why.clone());
-                self.set_status(Tone::Error, why);
+                hud.set_hands_free(false);
+                self.voice_error(why);
             }
+            UiMsg::Spoke if hud.hands_free => hud.voice = Voice::Transcribing,
+            UiMsg::Heard(answer) if hud.hands_free => {
+                hud.voice = Voice::Listening;
+                match answer {
+                    Ok(words) => return self.overhear(words.trim()),
+                    Err(why) => self.voice_error(why),
+                }
+            }
+            // Listening ended while the words were on their way.
+            UiMsg::Spoke | UiMsg::Heard(_) => {}
             UiMsg::TogglePen => hud.pen_active = !hud.pen_active && !hud.running,
             UiMsg::StrokeDrawn { display, stroke } => self.add_stroke(display, stroke),
             UiMsg::UndoStroke => {
@@ -304,6 +350,11 @@ impl UiState {
             UiMsg::Quit => return Some(UserIntent::Quit),
             UiMsg::SaveSettings(draft) => {
                 let config = draft.to_config().ok()?;
+                // Paused listening stays paused, unless this is what turns it on.
+                let always = draft.listens_always();
+                if self.hud.hands_free && !always || always && !self.settings.listens_always() {
+                    self.hud.set_hands_free(always);
+                }
                 self.settings = *draft;
                 return Some(UserIntent::SaveSettings(Box::new(config)));
             }
@@ -338,6 +389,32 @@ impl UiState {
         Some(UserIntent::Voice(on))
     }
 
+    fn hear(&mut self, words: &str) {
+        self.hud.heard.id += 1;
+        self.hud.heard.words = words.trim().to_owned();
+    }
+
+    fn voice_error(&mut self, why: String) {
+        // The status line is too short to say what to do about it.
+        self.hud.log_open = true;
+        self.log(Tone::Error, why.clone());
+        self.set_status(Tone::Error, why);
+    }
+
+    /// Hands-free words run on their own, and never touch what is typed. Words that cannot run
+    /// are only shown: talk during a run is not meant for the next one.
+    fn overhear(&mut self, words: &str) -> Option<UserIntent> {
+        if words.is_empty() {
+            return None;
+        }
+        self.hear(words);
+        if self.hud.running || self.settings_open {
+            self.log(Tone::You, words);
+            return if means_stop(words) { self.stop() } else { None };
+        }
+        Some(self.start_run(words.to_owned()))
+    }
+
     fn add_stroke(&mut self, display: String, stroke: Stroke) {
         if !self.hud.pen_active {
             return;
@@ -355,7 +432,7 @@ impl UiState {
     }
 
     fn submit(&mut self) -> Option<UserIntent> {
-        if self.hud.voice != Voice::Off && !self.hud.running {
+        if self.hud.voice != Voice::Off && !self.hud.hands_free && !self.hud.running {
             return self.listen(false);
         }
         let text = self.hud.prompt.trim().to_owned();
@@ -366,6 +443,14 @@ impl UiState {
         if self.hud.running || (text.is_empty() && self.scene.strokes.is_empty()) {
             return None;
         }
+        self.hud.prompt.clear();
+        Some(self.start_run(text))
+    }
+
+    fn start_run(&mut self, text: String) -> UserIntent {
+        if !text.is_empty() {
+            self.log(Tone::You, text.clone());
+        }
         let request = AgentRequest {
             text,
             strokes: std::mem::take(&mut self.scene.strokes),
@@ -374,15 +459,13 @@ impl UiState {
         };
         self.scene.annotations.clear();
         self.scene.cursor = None;
-        self.hud.prompt.clear();
-        self.hud.log.clear();
         self.hud.pen_active = false;
         self.hud.running = true;
         self.set_status(Tone::Normal, "Starting");
-        Some(UserIntent::Run {
+        UserIntent::Run {
             request,
             display: self.scene.ink_display.take(),
-        })
+        }
     }
 
     pub fn apply_run_event(&mut self, event: &RunEvent) {
@@ -466,7 +549,23 @@ impl UiState {
     }
 }
 
+/// Whether speech during a run asks to end it, and says nothing else.
+fn means_stop(words: &str) -> bool {
+    let words: Vec<String> = words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let known = |w: &String| ["stop", "cancel", "kite", "please"].contains(&w.as_str());
+    words.iter().all(known) && words.iter().any(|w| w == "stop" || w == "cancel")
+}
+
 impl HudState {
+    fn set_hands_free(&mut self, on: bool) {
+        self.hands_free = on;
+        self.voice = if on { Voice::Listening } else { Voice::Off };
+    }
+
     fn add_words(&mut self, words: &str) {
         let words = words.trim();
         if !self.prompt.is_empty() && !self.prompt.ends_with(' ') && !words.is_empty() {
@@ -895,6 +994,45 @@ mod tests {
         ui.update(UiMsg::CloseSettings);
         assert!(ui.update(UiMsg::Submit).is_some());
         assert_eq!(ui.update(UiMsg::Transcript("during a run".into())), None);
+    }
+
+    #[test]
+    fn hands_free_runs_what_is_said_and_leaves_the_typing_alone() {
+        let mut ui = ui();
+        let mut draft = ui.settings.clone();
+        draft.hands_free = true;
+        ui.update(UiMsg::SaveSettings(Box::new(draft)));
+        assert!(ui.hud.hands_free);
+        assert_eq!(ui.update(UiMsg::HoldVoice(true)), None);
+        assert_eq!(ui.update(UiMsg::HoldVoice(false)), None);
+
+        ui.update(UiMsg::SetPrompt("half typed".into()));
+        let heard = |words: &str| UiMsg::Heard(Ok(words.into()));
+        ui.update(UiMsg::Spoke);
+        assert_eq!(ui.update(heard("")), None);
+        let Some(UserIntent::Run { request, .. }) = ui.update(heard(" Click save. ")) else {
+            panic!("the words start the run");
+        };
+        assert_eq!(request.text, "Click save.");
+        assert_eq!(ui.hud.heard.words, "Click save.");
+        assert_eq!(ui.hud.prompt, "half typed");
+
+        assert_eq!(ui.update(heard("Don't stop there")), None);
+        assert_eq!(ui.hud.log.back().unwrap().text, "Don't stop there");
+        assert_eq!(ui.update(heard("Stop, please!")), Some(UserIntent::Stop));
+        ui.end_run();
+        assert_eq!(ui.hud.voice, Voice::Listening, "still, after a run");
+
+        // Paused by hand, it neither hears nor comes back when other settings are saved.
+        let pause = ui.update(UiMsg::ToggleVoice);
+        assert_eq!(pause, Some(UserIntent::HandsFree(false)));
+        assert_eq!(ui.update(heard("late words")), None);
+        ui.update(UiMsg::SaveSettings(Box::new(ui.settings.clone())));
+        assert!(!ui.hud.hands_free);
+        assert_eq!(
+            ui.update(UiMsg::HoldVoice(true)),
+            Some(UserIntent::Voice(true))
+        );
     }
 
     #[test]

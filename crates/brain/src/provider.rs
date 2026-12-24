@@ -117,7 +117,7 @@ pub fn provider_from_config(config: &ProviderConfig) -> Box<dyn LlmProvider> {
 /// The observation block sent with each turn.
 impl TurnRequest {
     /// The pictures to send with [`observation_text`], in its order, each with a file name.
-    fn pictures(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+    pub(crate) fn pictures(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         let annotated = self.annotated_jpeg.as_deref().unwrap_or_default();
         [
             ("clean.jpg", self.clean_jpeg.as_slice()),

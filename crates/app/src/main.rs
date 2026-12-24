@@ -7,6 +7,7 @@ use kite_brain::audio::OpenAiCompatStt;
 use kite_brain::config::{BrainConfig, CliTool, ProviderConfig, SttConfig, Thinking};
 use kite_brain::provider::{LlmProvider, ScriptedFakeProvider, provider_from_config};
 use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent, RunOutcome};
+use kite_brain::trace;
 use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
 use kite_core::annotation::AnnotationBundle;
 use kite_core::coords::NormPt;
@@ -144,6 +145,8 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Show how each model does and what goes wrong, from the traces of past runs
+    Traces,
     /// Stop every running Kite on this machine
     Stop,
 }
@@ -185,6 +188,7 @@ fn main() -> ExitCode {
             memory_dir,
             config,
         }),
+        Command::Traces => traces(),
         Command::Stop => stop(),
     };
     match result {
@@ -325,6 +329,12 @@ fn sample_plan(text: String) -> Result<Vec<AgentAction>, Box<dyn Error>> {
         summary: "sample plan complete".into(),
     });
     Ok(plan)
+}
+
+fn traces() -> Result<(), Box<dyn Error>> {
+    let dir = trace::traces_dir(&BrainConfig::load()?.memory_dir);
+    print!("{}", trace::report(&dir)?);
+    Ok(())
 }
 
 fn stop() -> Result<(), Box<dyn Error>> {
@@ -573,6 +583,8 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
     if args.allow_confirm {
         config.headless_deny_confirm = false;
     }
+    // The fake desktop would spoil the numbers of `kite traces`.
+    config.traces &= !args.fake;
     if args.thinking.is_some() {
         config.thinking = args.thinking;
     }

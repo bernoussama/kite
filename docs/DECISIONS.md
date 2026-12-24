@@ -135,3 +135,17 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: A transcript with words submits the prompt. Silence, an open Settings window or a run in progress submits nothing and keeps the words.
 - **Why**: The owner asked for it. A misheard request still meets the mode, the countdown and Stop.
 - **Rejected alternatives**: Filling the prompt and waiting for Run.
+
+### 2026-12-24: Hands-free listening with a local voice detector
+
+- **Choice**: `earshot`, a pure-Rust neural detector, decides on this machine what is speech. A sentence starts after 130 ms of voice, keeps the 400 ms before it, and ends after 1 s of silence.
+- **Why**: Only speech should be transcribed. Twenty seconds each of typing, pink noise, white noise and a tone gave no sentence; three synthetic voices over each noise gave exactly one. Listening costs about 4% of one core.
+- **Cost**: It acts on any voice it hears. It is off by default.
+- **Rejected alternatives**: A loudness threshold, which cannot tell typing from talking; Silero, which needs the ONNX runtime; a wake word, until people talking nearby proves a problem.
+
+### 2026-12-24: Traces of real use, kept on the machine
+
+- **Choice**: Every overlay and command-line run leaves a trace in the memory folder, on by default, off with one setting, summed up by `kite traces`.
+- **Why**: The owner wants to see what models struggle with, and a failure cannot be understood without the picture the model saw.
+- **Cost**: The pictures show whatever was on the screen, and nothing deletes old ones.
+- **Rejected alternatives**: Uploading them; keeping typed text; automatic deletion, until the size matters.
