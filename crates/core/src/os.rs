@@ -1,0 +1,156 @@
+//! The seams between Kite and an operating system. Backends live in `kite-platform`;
+//! deterministic in-memory ones live in [`crate::fakes`].
+
+use crate::action::{Modifier, MouseButton};
+use crate::coords::{DisplayRect, GlobalPt};
+use crate::safety::Permit;
+use crate::screen_graph::{AxTree, Frame, ProcessRef, WindowIdentity};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error("{feature} is not supported on {os} yet")]
+    Unsupported {
+        os: &'static str,
+        feature: &'static str,
+    },
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0} timed out")]
+    Timeout(String),
+    #[error("stopped by {0}")]
+    Stopped(StopChannel),
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = PlatformError> = std::result::Result<T, E>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowQuery {
+    Focused,
+    /// The frontmost window of one process, focused or not.
+    Of(ProcessRef),
+}
+
+pub trait ScreenCapture {
+    fn displays(&mut self) -> Result<Vec<DisplayRect>>;
+    fn capture(&mut self, display: &DisplayRect) -> Result<Frame>;
+    fn window(&mut self, query: WindowQuery) -> Result<Option<WindowIdentity>>;
+}
+
+/// An approved accessibility write.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxOp {
+    Invoke { id: String, action: String },
+    SetValue { id: String, value: String },
+}
+
+pub trait Accessibility {
+    /// Walk one window's tree. Implementations must bound the walk, never read a
+    /// password field's text, and keep ids stable for the same element.
+    fn snapshot(&mut self, window: &WindowIdentity) -> Result<AxTree>;
+    fn perform(&mut self, permit: Permit<AxOp>, process: ProcessRef) -> Result<()>;
+    /// The process currently holding `pid`, if any.
+    fn process(&mut self, pid: u32) -> Option<ProcessRef>;
+}
+
+/// Approved pointer or keyboard input, with every target already resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputOp {
+    Click {
+        at: GlobalPt,
+        button: MouseButton,
+        count: u8,
+    },
+    Drag {
+        from: GlobalPt,
+        to: GlobalPt,
+    },
+    Scroll {
+        at: GlobalPt,
+        dx: i32,
+        dy: i32,
+    },
+    TypeText(String),
+    KeyChord {
+        mods: Vec<Modifier>,
+        key: String,
+    },
+}
+
+pub trait InputInjector {
+    /// Inject one operation. Long operations must poll `stop` and, when it fires,
+    /// release everything they hold and return [`PlatformError::Stopped`].
+    fn inject(&mut self, permit: Permit<InputOp>, stop: &mut dyn StopMonitor) -> Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopChannel {
+    StopFile,
+    Signal,
+    PhysicalInput,
+}
+
+impl std::fmt::Display for StopChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StopFile => "stop file",
+            Self::Signal => "SIGUSR1",
+            Self::PhysicalInput => "physical input",
+        })
+    }
+}
+
+pub trait StopMonitor {
+    /// Channels that would actually fire right now.
+    fn armed(&self) -> Vec<StopChannel>;
+    /// The channel that fired. Latched: once stopped, always stopped.
+    fn poll(&mut self) -> Option<StopChannel>;
+}
+
+pub trait SttProvider {
+    fn transcribe(&self, audio: &Path) -> Result<String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Ok,
+    /// Works, with something lost.
+    Degraded,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub status: Status,
+    pub detail: String,
+}
+
+/// What this machine can do, as probed at startup.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlatformCapabilities {
+    pub os: String,
+    pub backend: String,
+    pub compositor: String,
+    pub displays: Vec<DisplayRect>,
+    /// Display-server protocols Kite can use, with the advertised version.
+    pub protocols: BTreeMap<String, Option<u32>>,
+    pub checks: Vec<Check>,
+}
+
+pub struct Platform {
+    pub capture: Box<dyn ScreenCapture>,
+    pub accessibility: Box<dyn Accessibility>,
+    pub input: Box<dyn InputInjector>,
+    pub stop: Box<dyn StopMonitor>,
+    pub stt: Box<dyn SttProvider>,
+    pub capabilities: PlatformCapabilities,
+}
