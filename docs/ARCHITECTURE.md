@@ -1,8 +1,8 @@
 # Architecture
 
-Kite is a Rust workspace for a desktop voice, text and ink agent. Two crates exist today:
-`kite-core` (OS-neutral model, ScreenGraph and safety gate) and `kite-platform` (OS backends
-behind core traits), with a small `kite` CLI on top. No model, Rune runtime or overlay is
+Kite is a Rust workspace for a desktop voice, text and ink agent. Three crates exist today:
+`kite-core` (OS-neutral model, ScreenGraph and safety gate), `kite-platform` (OS backends
+behind core traits) and `kite`, a small CLI on top. No model, Rune runtime or overlay is
 wired in yet; the CLI exercises observe, plan and doctor.
 
 ## System at a glance
@@ -31,7 +31,7 @@ flowchart LR
 | Subsystem | Key files | Responsibility |
 |---|---|---|
 | CLI | `crates/app/src/main.rs` | `doctor` (capabilities, `--json`), `dry-run` (observe + sample plan, fake desktop with `--fake`), `stop` |
-| Core types | `crates/core/src/{action,coords,os}.rs` | `AgentAction` / `Target` / `OverlayCmd`, normalised and global coordinates, OS traits (`ScreenCapture`, `Accessibility`, `InputInjector`, `StopMonitor`, `Stt`, `Platform`) |
+| Core types | `crates/core/src/{action,coords,os}.rs` | `AgentAction` / `Target` / `OverlayCmd`, normalised and global coordinates, OS traits (`ScreenCapture`, `Accessibility`, `InputInjector`, `StopMonitor`, `SttProvider`) and the `Platform` bundle |
 | ScreenGraph | `crates/core/src/screen_graph.rs` | Snapshot tying window identity, display, redacted `AxTree` and 32×32 pixel tile hashes into one coherent view |
 | SafetyGate | `crates/core/src/safety.rs` | The single decision point: mode rules, stop state, process/freshness checks, destructive confirmation tickets, and `Permit<T>` issuance |
 | Session | `crates/core/src/session.rs` | Only path from `AgentAction` to a backend: `observe`, `step`, `confirm`; owns the gate and per-display tile grids |
@@ -87,7 +87,7 @@ flowchart LR
   targets on that tile. Coordinates must land on some display.
 - **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`).
   `confirm()` must re-run all permits checks, not just check elapsed time. The typed-text buffer
-  dedupes `su` + `do` across actions and clears on Enter, so splitting a command cannot dodge
+  joins text across actions (`su` + `do` is judged as `sudo`) and clears on Enter, so splitting a command cannot dodge
   classification.
 - **Stop channels.** Stop file fires on *any* change since arming (old files do not block later
   runs); symlinks are refused. Physical input from `/dev/input` stops Drive by default; this is
@@ -96,8 +96,9 @@ flowchart LR
 - **Keyboard.** Native injection uses one fixed US XKB keymap; `wtype` is only for characters
   or keys that keymap lacks, fed over stdin. Keep it that way; `wtype` for everything breaks
   shortcuts by inventing keycodes per call.
-- **Staleness vs. performance.** `TileGrid` is keyed per display and retained across snapshots
-  in `Session`; dropping it would force full-frame hashing.
+- **Tile history.** `Session` keeps one `TileGrid` per display across snapshots. Every update
+  hashes the whole frame; the kept grid is what gives tile revisions and the dirty rectangle,
+  so dropping it would mark the whole frame dirty each time.
 - **Honest limits today:** pointer/keyboard injection was live-tested on headless labwc, not on
   Hyprland itself. Portal capture/remote-desktop sessions are only probed, not implemented
   (backend returns `Unsupported`). macOS and Windows are stubs. The destructive classifier is
