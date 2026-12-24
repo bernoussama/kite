@@ -1,0 +1,128 @@
+# Architecture
+
+Kite is a Rust workspace for a desktop voice, text and ink agent (**Annotate-to-Act**,
+**Guide**, **Background**, **Drive**), built first-class for Omarchy/Hyprland. Five crates:
+`kite-core` (OS-neutral model, ScreenGraph and safety gate), `kite-platform` (OS backends
+behind core traits), `kite-brain` (streaming LLM loop, providers, memory, vision, audio/STT),
+`kite-overlay` (Rune UI: canvases, HUD, settings) and `kite` (CLI). `core`, `platform` and
+`brain` are Rune-free; only `overlay` depends on Rune.
+
+## System at a glance
+
+```mermaid
+flowchart LR
+  CLI[kite CLI<br/>doctor / dry-run / run / stop] --> RES[resolve request<br/>text · bundle · audio→STT]
+  RES --> RUN[AgentRunner<br/>observe / stream / step / confirm]
+  RUN --> PROV[LlmProvider<br/>OpenAI-compat · Anthropic · CLI · fake]
+  PROV --> PARSER[Protocol parser<br/>SSE + emit_actions JSON]
+  RUN --> COMP[Compositor<br/>clean + annotated JPEG · strokes]
+  RUN --> MEM[Memory<br/>markdown · history.jsonl]
+  RUN --> S[Session<br/>observe / step / confirm]
+  S --> G[SafetyGate<br/>Permit&lt;T&gt; · modes · freshness]
+  G -->|Permit&lt;InputOp&gt;| IN[InputInjector<br/>virtual pointer/keyboard]
+  G -->|Permit&lt;AxOp&gt;| AX[Accessibility<br/>AT-SPI]
+  G -->|Overlay / Done / Wait| S
+  S --> SN[ScreenSnapshot<br/>tiles + redacted AT-SPI]
+  S --> CAP[ScreenCapture<br/>Hyprland/grim · wlroots]
+  S --> STOP[StopMonitor<br/>stop file · SIGUSR1 · /dev/input]
+  CLI --> PLAT[detect_platform<br/>probe protocols / portal / compositor]
+  PLAT --> CAP
+  PLAT --> IN
+  PLAT --> AX
+  PLAT --> STOP
+  APP[kite app<br/>not wired yet] -.-> OVERLAY[OverlayApp / OverlayController<br/>Rune canvases · HUD · Settings]
+  OVERLAY --> STATE[UiState reducer<br/>Rune-free]
+  RUN -. RunEvent .-> OVERLAY
+  OVERLAY -. UserIntent .-> APP
+```
+
+## Subsystems & entrypoints
+
+| Subsystem | Key files | Responsibility |
+|---|---|---|
+| CLI | `crates/app/src/main.rs` | `doctor`, `dry-run`, `run` (4 modes, text/bundle/audio, provider/STT flags, `--fake`), `stop`; does not use the overlay yet |
+| Core types | `crates/core/src/{action,coords,os}.rs` | `AgentAction`/`Target`/`OverlayCmd`, normalised/global/display coordinates, OS traits (`ScreenCapture`, `Accessibility`, `InputInjector`, `StopMonitor`, `SttProvider`) and `Platform` |
+| ScreenGraph | `crates/core/src/screen_graph.rs` | Snapshot tying window identity, display, redacted `AxTree` and 32×32 tile hashes into one coherent view |
+| SafetyGate | `crates/core/src/safety.rs` | Single decision point: mode rules, stop state, process/freshness checks, destructive 5s countdown tickets, `Permit<T>` issuance, target resolution |
+| Session | `crates/core/src/session.rs` | Only path from `AgentAction` to a backend: `observe`, `step`, `confirm`; owns the gate and per-display tile grids |
+| Annotations | `crates/core/src/annotation.rs` | `.hexannotation` v1 reader/writer preserving unknown fields; normalised `Stroke` points in `0..=10_000` |
+| Fakes | `crates/core/src/fakes.rs` | Deterministic fake desktop/backend for offline tests and `--fake` |
+| Brain config | `crates/brain/src/config.rs` | `BrainConfig` from `~/.config/kite/config.{toml,json}` plus `KITE_*` env overrides |
+| AgentRunner | `crates/brain/src/runner.rs` | Observe → compose → provider stream → `Session::step`/`confirm` loop; refusal/staleness feedback, stall cap, `RunEvent`s, timings |
+| Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex` CLIs, scripted fake |
+| Protocol | `crates/brain/src/protocol.rs` | `emit_actions` tool schema; incremental SSE/tool-call parsing and non-streaming fallback |
+| Memory | `crates/brain/src/memory.rs` | Bounded Markdown memory into the system prompt; append-only `history.jsonl` timings |
+| Compositor | `crates/brain/src/compositor.rs` | Scaled clean JPEG plus optional annotated JPEG with numbered stroke polylines and normalised metadata |
+| Audio / STT | `crates/brain/src/audio.rs`, `crates/platform/src/stt.rs` | Mic capture/resample/WAV helpers, speech RMS check, OpenAI-compatible transcription, local `hex transcribe --json` |
+| Platform dispatch | `crates/platform/src/lib.rs`, `src/{stt,tool,unsupported}.rs` | Selects OS module; shared tool lookup, Hex STT and unsupported stubs |
+| Linux backend | `crates/platform/src/linux/mod.rs` | Probes Wayland globals, Hyprland, AT-SPI and portals; chooses Hyprland / Wlroots / Portal / None; assembles `Platform` and `doctor` checks |
+| Hyprland + capture | `crates/platform/src/linux/hyprland.rs`, `wayland.rs` | Displays/windows via `hyprctl`, pixels via `grim`; probe globals, Wayland sessions |
+| Input injection | `crates/platform/src/linux/wayland.rs`, `keyboard.rs` | `zwlr_virtual_pointer_v1`; `zwp_virtual_keyboard_v1` with fixed US keymap, `wtype` fallback |
+| Accessibility | `crates/platform/src/linux/atspi.rs` | AT-SPI tree walk, password/secret flagging, action/value writes |
+| Stop channels | `crates/platform/src/linux/stop.rs`, `private.rs`, `portal.rs` | Stop file (private dir, symlink-safe), `SIGUSR1`, `/dev/input` takeover; portal probe and restore-token storage |
+| Stubs | `crates/platform/src/macos/mod.rs`, `windows/mod.rs` | Compilable trait stubs returning `Unsupported` |
+| Overlay state | `crates/overlay/src/{state,draft}.rs` | Rune-free `UiState` reducer for `UiMsg`/`UserIntent` and `RunEvent`, stroke drafts ↔ `Stroke`, editable `SettingsDraft` |
+| Overlay surfaces | `crates/overlay/src/{app,canvas,hud,settings,theme,lib}.rs` | `OverlayApp` owns Rune `OverlaySpec` surfaces; `OverlayController` drives shared state from any thread; canvas/HUD/settings views; shared theme |
+| Headless scenes | `crates/overlay/src/scenes.rs`, `src/bin/kite-overlay-snap.rs`, `tests/snap.rs` | Render five named scenes to PNG/tree with no display server; rejects flags that could open a window |
+| Live test harness | `scripts/live-wayland-test.sh`, `crates/platform/tests/live_wayland.rs`, `fixture.py` | Real GTK fixture inside throwaway headless labwc, never the user's desktop |
+
+## Request / data lifecycle
+
+1. **Platform detection**: `detect_platform()` probes Wayland globals, Hyprland version, AT-SPI
+   and portals, picks a backend, and arms the stop monitor. `run` builds the `SafetyGate` for
+   the chosen mode (Background binds a process via `--pid` or the focused window).
+2. **Resolve request**: CLI text, `.hexannotation` strokes/transcript and `--audio`
+   transcription merge into one `AgentRequest`; STT time is recorded.
+3. **Observe**: `Session::observe()` captures displays/windows/tree/frame, retries until the
+   window identity and bounds are stable, redacts secrets in `AxTree::new`, and blacks out
+   sensitive bounds before tile hashing. The compositor encodes clean and, when ink exists,
+   annotated JPEGs plus stroke metadata.
+4. **Think**: the runner sends the system prompt (mode rules + bounded memory), history, AX
+   summary, images and stroke metadata to the provider; actions stream out via the parser and
+   emit `RunEvent::ActionPlanned` as they arrive.
+5. **Act**: each action goes through `Session::step`/`confirm`. `SafetyGate` re-observes and
+   judges with `Permit<T>`; DryRun plans; destructive actions return a 5s `Ticket` and wait
+   out `confirm`, re-checking everything. Refusals/staleness feed back into the next turn.
+6. **Overlay (when wired)**: the application feeds `RunEvent`s to
+   `OverlayController::apply_run_event`, snapshots to `OverlayController::see`, and receives
+   `UserIntent`s; `OverlayState` updates surfaces through a shared `Hub`.
+7. **Finish**: `done` ends with `RunOutcome::Done`; consecutive stalled turns stop after
+   `MAX_CONSECUTIVE_STALLS`; `max_turns` yields `MaxTurns`. Timings append to `history.jsonl`.
+
+## Invariants & sharp edges
+
+- **Permits are the safety boundary.** `Permit<T>` is constructible only inside `safety.rs`,
+  is not `Clone`, and backends accept only permits. Never add a public constructor or a
+  backend method taking raw `InputOp`/`AxOp`.
+- **Session is the only action path.** The brain and overlay never call backends directly;
+  every `AgentAction` goes through `Session::step`/`confirm`, including fake providers.
+- **Secret handling is structural, within the focused window's AT-SPI view.** Password text
+  is never requested, sensitive bounds are blacked out before hashing; overlay `describe()`
+  logs character counts, never typed text. Plain text outside AT-SPI is not covered.
+- **Overlay never acts on the desktop.** "Run Now" only records approval
+  (`UserIntent::ApproveCountdown`); `SafetyGate::confirm` still refuses until `ready_at`
+  (`Refusal::CountdownRunning`), and Cancel remains live.
+- **Only the user's pen captures the pointer.** `click_through_for()` is false solely while
+  `pen_active`; no agent mode captures input, and a run clears the pen. The HUD uses
+  `OverlayInput::Regions`, canvases `OverlayInput::None`/`All`. Keys are released while the
+  agent runs except while the user decides a countdown.
+- **Overlay state is Rune-free.** `state.rs` holds the reducer; Rune only lives in views/app.
+  `Hub` locks with poison recovery so a panic cannot kill Stop/Cancel. State must survive
+  calls made before surfaces exist (`Hub::sync` after attach).
+- **Overlay uses `OverlaySpec` (layer-shell)**, not `WindowOptions::overlay`, and drops
+  `exclude_from_capture` as ineffective on Wayland; the app must keep the overlay out of the
+  agent's screenshots itself.
+- **Not verified on a live desktop.** No overlay window has been opened live; layer-shell
+  stacking, keyboard focus and click-through are checked only at state/call level and by
+  headless PNG renders of the five scenes. `OverlayApp::run` has never run.
+- **Not wired into `crates/app` yet.** `RunEvent` carries no snapshot, so the application
+  must call `OverlayController::see(snapshot)` before accessibility/normalised targets can be
+  placed; it must bind global Esc to `UiMsg::Escape` during a countdown (overlay hears Esc
+  only while focused); it must act on every `UserIntent` and bind Background mode's app.
+- **Displays are snapshotted at launch.** Displays plugged in later get no canvas until the
+  application restarts. Unmatched displays are logged and skipped.
+- **Strokes are single-display.** Ink does not name its display, so `OverlayScene` tracks
+  `ink_display`; drawing elsewhere errors until cleared, and ink is handed over once on submit.
+- **Countdown banner forces the HUD bar** and cannot be folded to the orb while pending.
+- **One run at a time.** `Submit` is ignored while running or when prompt and ink are empty;
+  mode cannot change while running; `TogglePen` is refused while running.
