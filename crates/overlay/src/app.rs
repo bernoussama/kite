@@ -200,7 +200,7 @@ impl Surfaces {
                 self.settings.open();
             }
             (true, false) => self.settings.hide(),
-            // The list of microphones arrives while the window is open.
+            // The lists of microphones and models arrive while the window is open.
             (true, true) => self.settings.update(|_, _| {}),
             _ => {}
         }

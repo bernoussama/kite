@@ -27,19 +27,23 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CliTool {
     #[default]
     Claude,
     Codex,
+    OpenCode,
 }
 
 impl CliTool {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::OpenCode];
+
     pub fn program(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
         }
     }
 }
@@ -87,6 +91,18 @@ impl Default for ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// This tool, with the requested model or else the one already chosen for the same tool.
+    pub fn with_cli(&self, tool: CliTool, model: Option<String>) -> Self {
+        let saved = match self {
+            Self::Cli { tool: t, model } if *t == tool => model.clone(),
+            _ => None,
+        };
+        Self::Cli {
+            tool,
+            model: model.or(saved),
+        }
+    }
+
     pub fn model(&self) -> Option<&str> {
         match self {
             Self::OpenAiCompat { model, .. } | Self::Anthropic { model, .. } => Some(model),
@@ -531,10 +547,6 @@ impl BrainConfig {
                 } => Some((base_url.clone(), api_key_env.clone(), model.clone())),
                 _ => None,
             };
-            let cli_model = match &self.provider {
-                ProviderConfig::Cli { model, .. } => model.clone(),
-                _ => None,
-            };
             self.provider = match kind.as_str() {
                 "openai_compat" | "openai-compat" | "openai" | "ollama" | "openrouter" => {
                     let fallback_base = if kind == "openrouter" {
@@ -577,19 +589,14 @@ impl BrainConfig {
                             .unwrap_or_else(default_anthropic_model),
                     }
                 }
-                "claude" => ProviderConfig::Cli {
-                    tool: CliTool::Claude,
-                    model: requested_model.or(cli_model),
+                other => match CliTool::ALL.into_iter().find(|t| t.program() == other) {
+                    Some(tool) => self.provider.with_cli(tool, requested_model),
+                    None => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown KITE_PROVIDER {other:?} (expected openai_compat, anthropic, claude, codex or opencode)"
+                        )));
+                    }
                 },
-                "codex" => ProviderConfig::Cli {
-                    tool: CliTool::Codex,
-                    model: requested_model.or(cli_model),
-                },
-                other => {
-                    return Err(ConfigError::Invalid(format!(
-                        "unknown KITE_PROVIDER {other:?} (expected openai_compat, anthropic, claude or codex)"
-                    )));
-                }
             };
             return Ok(());
         }
@@ -760,6 +767,26 @@ model = "whisper-1"
                 .unwrap()
                 .contains("max_turns")
         );
+    }
+
+    #[test]
+    fn a_cli_keeps_its_own_model_and_never_gets_another_ones() {
+        let mut cfg = BrainConfig::from_toml(
+            "[provider]\ntype = \"cli\"\ntool = \"opencode\"\nmodel = \"zai/glm-5.4\"",
+        )
+        .unwrap();
+        let saved = cfg.provider.clone();
+        let env = |provider: &'static str| {
+            move |key: &str| (key == "KITE_PROVIDER").then(|| provider.to_owned())
+        };
+        cfg.apply_env_overrides(&env("opencode")).unwrap();
+        assert_eq!(cfg.provider, saved);
+        cfg.apply_env_overrides(&env("codex")).unwrap();
+        let codex = ProviderConfig::Cli {
+            tool: CliTool::Codex,
+            model: None,
+        };
+        assert_eq!(cfg.provider, codex);
     }
 
     #[test]

@@ -77,6 +77,8 @@ enum ProviderArg {
     Anthropic,
     Claude,
     Codex,
+    #[value(name = "opencode")]
+    OpenCode,
 }
 
 #[derive(Subcommand)]
@@ -388,10 +390,6 @@ fn apply_provider_flags(
             } => Some((base_url.clone(), api_key_env.clone(), model.clone())),
             _ => None,
         };
-        let existing_cli = match &config.provider {
-            ProviderConfig::Cli { model, .. } => model.clone(),
-            _ => None,
-        };
         config.provider = match provider {
             ProviderArg::OpenAiCompat => {
                 let (base, key, current_model) = existing_openai.unwrap_or_else(|| {
@@ -421,14 +419,9 @@ fn apply_provider_flags(
                     model: model.or(Some(current_model)).unwrap_or_default(),
                 }
             }
-            ProviderArg::Claude => ProviderConfig::Cli {
-                tool: CliTool::Claude,
-                model: model.or(existing_cli),
-            },
-            ProviderArg::Codex => ProviderConfig::Cli {
-                tool: CliTool::Codex,
-                model: model.or(existing_cli),
-            },
+            ProviderArg::Claude => config.provider.with_cli(CliTool::Claude, model),
+            ProviderArg::Codex => config.provider.with_cli(CliTool::Codex, model),
+            ProviderArg::OpenCode => config.provider.with_cli(CliTool::OpenCode, model),
         };
     } else {
         config.provider.set_model(model);
@@ -766,6 +759,7 @@ mod tests {
             "anthropic",
             "claude",
             "codex",
+            "opencode",
         ] {
             Cli::try_parse_from(["kite", "run", "--provider", provider])
                 .unwrap_or_else(|e| panic!("provider {provider}: {e}"));

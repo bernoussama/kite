@@ -122,3 +122,16 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Enable cpal's `pulseaudio` feature, which prefers PulseAudio or `pipewire-pulse` and falls back to ALSA. Save the chosen source's id and name; report a missing one instead of using another.
 - **Why**: ALSA lists plugins and raw cards that PipeWire holds busy, so it cannot fill a picker. The PulseAudio client is pure Rust and gives real names, stable ids and the default source. Recording from the wrong microphone unnoticed is worse than an error.
 - **Rejected alternatives**: cpal's `pipewire` feature, which needs libpipewire and bindgen to build; calling `pactl`; reading the mute state, which cpal does not expose, so the message suggests checking it.
+
+### 2026-12-24: Agent CLIs answer, only Kite acts
+
+- **Choice**: Claude Code runs with `--tools ""` and no MCP servers; OpenCode with an agent that denies every permission, passed in `OPENCODE_CONFIG_CONTENT`; Codex with no shell, apps or plugins, `--ignore-user-config` and the read-only sandbox. Each gets the screenshots as attachments and runs in an empty folder.
+- **Why**: Screen content is in the prompt, so a web page can address the model. A stand-in model that tried to run a command and write a file succeeded through OpenCode's default agent and through Codex as Kite used to start it (with the sandbox off in its config), past the safety gate. Before this, screenshots were only named by path, so Claude and Codex never received them.
+- **Cost**: Codex ignores the user's default model and custom providers. OpenCode starts a private server each turn, and has no option to not save a session, so Kite chooses the session id and deletes it.
+- **Rejected alternatives**: A separate `OPENCODE_DB`, which loses accounts stored in it; OpenCode's background service, which ignores the per-run agent.
+
+### 2026-12-24: Speech runs without a click
+
+- **Choice**: A transcript with words submits the prompt. Silence, an open Settings window or a run in progress submits nothing and keeps the words.
+- **Why**: The owner asked for it. A misheard request still meets the mode, the countdown and Stop.
+- **Rejected alternatives**: Filling the prompt and waiting for Run.

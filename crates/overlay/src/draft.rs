@@ -11,11 +11,12 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::OpenAiCompat,
         Self::Anthropic,
         Self::Cli(CliTool::Claude),
         Self::Cli(CliTool::Codex),
+        Self::Cli(CliTool::OpenCode),
     ];
 
     fn of(config: &ProviderConfig) -> Self {
@@ -26,9 +27,17 @@ impl ProviderKind {
         }
     }
 
+    /// The local command that answers, if one does.
+    pub fn cli(self) -> Option<CliTool> {
+        match self {
+            Self::Cli(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
     /// Whether requests go to a URL Kite is given, rather than through a local command.
     pub fn has_endpoint(self) -> bool {
-        !matches!(self, Self::Cli(_))
+        self.cli().is_none()
     }
 }
 
@@ -303,7 +312,7 @@ mod tests {
             "max_tokens = 77\nheadless_deny_confirm = false",
             "max_tokens = 77\n[provider]\ntype = \"anthropic\"\nmodel = \"m\"\n[stt]\ntype = \"disabled\"",
             "[microphone]\nid = \"pulseaudio:usb\"\nname = \"Desk\"",
-            "max_tokens = 77\n[provider]\ntype = \"cli\"\ntool = \"codex\"\n[stt]\ntype = \"openai_compat\"",
+            "max_tokens = 77\n[provider]\ntype = \"cli\"\ntool = \"opencode\"\nmodel = \"zai/glm-5.4\"\n[stt]\ntype = \"openai_compat\"",
         ] {
             let config = BrainConfig::from_toml(toml).unwrap();
             assert_eq!(SettingsDraft::new(&config).to_config().unwrap(), config);

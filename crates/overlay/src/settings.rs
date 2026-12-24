@@ -9,6 +9,7 @@ use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 pub const WINDOW: (f32, f32) = (640.0, 640.0);
 const LABEL_WIDTH: f32 = 150.0;
+const MODELS_HEIGHT: f32 = 200.0;
 
 pub struct SettingsView {
     hub: Hub,
@@ -112,25 +113,74 @@ fn model(s: &SettingsView) -> Vec<El> {
         let (key, label) = match kind {
             ProviderKind::OpenAiCompat => ("provider-openai", "OpenAI-compatible"),
             ProviderKind::Anthropic => ("provider-anthropic", "Anthropic"),
-            ProviderKind::Cli(CliTool::Claude) => ("provider-claude", "Claude CLI"),
-            ProviderKind::Cli(CliTool::Codex) => ("provider-codex", "Codex CLI"),
+            ProviderKind::Cli(CliTool::Claude) => ("provider-claude", "Claude Code"),
+            ProviderKind::Cli(CliTool::Codex) => ("provider-codex", "Codex"),
+            ProviderKind::Cli(CliTool::OpenCode) => ("provider-opencode", "OpenCode"),
         };
         theme::choice(key, label, kind == s.draft.provider(), true).on_press(
             move |s: &mut SettingsView| {
                 s.draft.set_provider(kind);
                 s.fill();
+                if let Some(tool) = kind.cli() {
+                    s.hub.dispatch(UiMsg::ShowModels(tool));
+                }
             },
         )
     });
     let mut rows = vec![
-        labelled("Provider", theme::choices("Provider", providers)),
+        labelled(
+            "Provider",
+            theme::choices("Provider", providers).shrink().flex_wrap(),
+        ),
         field(s, Field::Model, "Model"),
     ];
+    if let Some(tool) = s.draft.provider().cli() {
+        rows.push(labelled("", models(s, tool)));
+    }
     if s.draft.shows(Field::BaseUrl) {
         rows.push(field(s, Field::BaseUrl, "Base URL"));
         rows.push(field(s, Field::KeyEnv, "API key variable"));
     }
     rows
+}
+
+/// The CLI's models that match what is typed in the field above. Choosing one fills it in.
+fn models(s: &SettingsView, tool: CliTool) -> El {
+    let typed = s.draft.get(Field::Model).trim();
+    let note = |note: String, color| text(note).font(theme::SMALL).color(color);
+    let found = match lock(&s.hub.ui).models.get(&tool) {
+        None => return note("Looking for models".into(), MUTED),
+        Some(Err(why)) => return note(why.clone(), DANGER),
+        Some(Ok(found)) => found.clone(),
+    };
+    let matching = matching(&found, typed);
+    if matching.is_empty() {
+        let unlisted = format!("{} does not list this model", tool.program());
+        return note(unlisted, MUTED);
+    }
+    let options = matching.into_iter().map(|name| {
+        let chosen = name.clone();
+        theme::choice(format!("model-{name}"), name, name == typed, true).on_press(
+            move |s: &mut SettingsView| {
+                s.draft.set(Field::Model, chosen.clone());
+                s.fill();
+            },
+        )
+    });
+    theme::choice_list("Models", options)
+        .max_h(MODELS_HEIGHT)
+        .scroll(ScrollSpec::default())
+}
+
+/// Everything while the field is empty or names a model, so another one can be picked.
+fn matching<'a>(models: &'a [String], typed: &str) -> Vec<&'a String> {
+    let typed = typed.to_lowercase();
+    let all = models.iter().any(|m| m.to_lowercase() == typed);
+    let has_words = |m: &str| typed.split_whitespace().all(|word| m.contains(word));
+    models
+        .iter()
+        .filter(|m| all || has_words(&m.to_lowercase()))
+        .collect()
 }
 
 fn speech(s: &SettingsView) -> Vec<El> {
@@ -262,5 +312,19 @@ fn key(field: Field) -> &'static str {
         Field::MaxTurns => "field-max-turns",
         Field::ImageMaxWidth => "field-image-width",
         Field::MemoryDir => "field-memory-dir",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn typing_narrows_the_models_and_a_chosen_one_shows_them_all() {
+        let models = ["zai/glm-5.4", "openai/gpt-6-luna", "opencode-go/gpt-6-luna"];
+        let models = models.map(String::from);
+        let count = |typed| super::matching(&models, typed).len();
+        assert_eq!(count(""), 3);
+        assert_eq!(count("LUNA go"), 1);
+        assert_eq!(count("zai/glm-5.4"), 3);
+        assert_eq!(count("sonnet"), 0);
     }
 }

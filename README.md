@@ -18,7 +18,8 @@ cargo run -p kite -- gui --bundle note.hexannotation
 cargo run -p kite -- doctor                      # what works on this machine (--json for scripts)
 ```
 
-Type, speak or draw what you want, choose a mode and press Run:
+Choose a mode, then type or draw what you want and press Run, or say it. Speech runs as soon as its
+words arrive, together with anything already typed or drawn:
 
 | Mode | What Kite does |
 |---|---|
@@ -36,7 +37,7 @@ Anything destructive counts down for five seconds first. Cancel, Stop, the stop 
 |---|---|
 | `Super+Alt+A` | Open or fold Kite (then click the text field to type) |
 | `Super+Alt+P` | Pen on or off |
-| `Super+Alt+V` | Speak while held |
+| `Super+Alt+V` | Speak while held; runs when you let go |
 | `Super+Alt+Escape` | Stop |
 
 They need a compositor with `xx_hotkey_manager_v1`, such as Hyprland 0.57. Elsewhere Kite says so and
@@ -83,8 +84,29 @@ Configuration lives in `~/.config/kite/config.toml` (or `config.json`) and can b
 `KITE_PROVIDER`, `KITE_BASE_URL`, `KITE_MODEL`, `KITE_STT`, `KITE_MEMORY_DIR` and friends. Markdown
 memory files (`user.md`, `instructions.md`, `memory.md`) and `history.jsonl` timings live in
 `~/.config/kite/memory`. Providers: OpenAI-compatible (OpenAI, OpenRouter, Ollama, DeepSeek,
-CLIProxyAPI), Anthropic, and the `claude` / `codex` CLIs. STT: local `hex` (Parakeet) or any
+CLIProxyAPI), Anthropic, and the Claude Code, Codex and OpenCode CLIs. STT: local `hex` (Parakeet) or any
 OpenAI-compatible `/v1/audio/transcriptions` server.
+
+### Claude Code, Codex and OpenCode
+
+Kite uses these with the accounts they are signed in to. Choose one in Settings and pick from its models, or
+type to narrow the list. In the file:
+
+```toml
+[provider]
+type = "cli"
+tool = "opencode"                       # or "claude", "codex"
+model = "opencode-go/gpt-6-luna"        # leave out for the CLI's default
+```
+
+They only answer; they cannot act on your computer. Kite starts Claude Code and OpenCode without any tools, and
+Codex without a shell, without your `config.toml` (so without your MCP servers, and with Codex's default model
+unless you pick one) and in its read-only sandbox.
+
+- Pick a model that accepts images. OpenCode also lists models that do not, and those cannot see the screen.
+- OpenCode saves every session, so Kite deletes its own after each turn. Traces of a screenshot can stay in
+  unused space of OpenCode's database file until it is overwritten.
+- Claude Code cannot list its models, so Kite offers the aliases for the latest ones.
 
 ### Speech
 

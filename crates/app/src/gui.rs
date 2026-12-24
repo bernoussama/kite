@@ -5,7 +5,7 @@ use crate::voice::{self, Listen};
 use crate::{GuiArgs, gate, platform, provider};
 use kite_brain::audio::microphones;
 use kite_brain::config::{BrainConfig, HotkeyConfig};
-use kite_brain::provider::LlmProvider;
+use kite_brain::provider::{LlmProvider, cli_models};
 use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent};
 use kite_core::action::RunMode;
 use kite_core::annotation::AnnotationBundle;
@@ -98,7 +98,14 @@ impl Kite {
                         Listen::Stop
                     });
                 }
-                UserIntent::FindMicrophones => {
+                UserIntent::FindChoices(cli) => {
+                    if let Some(tool) = cli {
+                        let ui = self.ui.clone();
+                        thread::spawn(move || {
+                            let found = cli_models(tool).map_err(|e| e.to_string());
+                            ui.dispatch(UiMsg::Models(tool, found));
+                        });
+                    }
                     let ui = self.ui.clone();
                     thread::spawn(move || {
                         let found = microphones().map_err(|e| e.to_string());

@@ -1,14 +1,14 @@
 //! Rune-free UI state: one reducer for user input ([`UiState::update`]) and one for
 //! agent progress ([`UiState::apply_run_event`]), plus display-local geometry.
 
-use kite_brain::config::Microphone;
+use kite_brain::config::{CliTool, Microphone};
 use kite_brain::runner::{AgentRequest, RunEvent};
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
 use kite_core::safety::{Refusal, locate};
 use kite_core::screen_graph::ScreenSnapshot;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -115,13 +115,13 @@ pub struct UiState {
     pub settings_open: bool,
     /// The microphones to choose from, or why they are unknown. None until the first answer.
     pub microphones: Option<Result<Vec<Microphone>, String>>,
+    /// The models each CLI offers, or why they are unknown. Without an entry until it answers.
+    pub models: BTreeMap<CliTool, Result<Vec<String>, String>>,
     /// Everything is drawn fully transparent, so a screenshot does not contain Kite.
     pub capturing: bool,
     /// Global keys that stop the agent right now, the easiest last. The countdown names one,
     /// so a key that does not work must not be in here.
     pub stop_keys: Vec<String>,
-    /// Run as soon as the words being spoken arrive.
-    submit_when_heard: bool,
     countdowns: u64,
 }
 
@@ -135,7 +135,7 @@ pub enum UiMsg {
     ToggleVoice,
     /// Push-to-talk: listen while held.
     HoldVoice(bool),
-    /// Recognised speech, appended to the prompt; listening is over.
+    /// Recognised speech: listening is over, and the prompt with these words runs.
     Transcript(String),
     /// Listening is over without any words, and why.
     VoiceFailed(String),
@@ -165,7 +165,10 @@ pub enum UiMsg {
     RunNow,
     OpenSettings,
     CloseSettings,
-    /// The answer to [`UserIntent::FindMicrophones`].
+    /// Settings now shows this CLI's models.
+    ShowModels(CliTool),
+    /// Answers to [`UserIntent::FindChoices`].
+    Models(CliTool, Result<Vec<String>, String>),
     Microphones(Result<Vec<Microphone>, String>),
     Quit,
     SaveSettings(Box<SettingsDraft>),
@@ -188,8 +191,9 @@ pub enum UserIntent {
     Import(PathBuf),
     /// The user approved early. `SafetyGate::confirm` still refuses before its deadline.
     ApproveCountdown,
-    /// List the microphones and answer with [`UiMsg::Microphones`].
-    FindMicrophones,
+    /// List what Settings offers: answer with [`UiMsg::Microphones`] and, for a CLI, with
+    /// [`UiMsg::Models`].
+    FindChoices(Option<CliTool>),
     SaveSettings(Box<kite_brain::config::BrainConfig>),
     Quit,
 }
@@ -202,9 +206,9 @@ impl UiState {
             settings,
             settings_open: false,
             microphones: None,
+            models: BTreeMap::new(),
             capturing: false,
             stop_keys: Vec::new(),
-            submit_when_heard: false,
             countdowns: 0,
         }
     }
@@ -234,13 +238,12 @@ impl UiState {
                 hud.voice = Voice::Off;
                 hud.add_words(&words);
                 self.set_status(Tone::Normal, "");
-                if std::mem::take(&mut self.submit_when_heard) {
+                if !words.trim().is_empty() {
                     return self.submit();
                 }
             }
             UiMsg::VoiceFailed(why) => {
                 hud.voice = Voice::Off;
-                self.submit_when_heard = false;
                 // The status line is too short to say what to do about it.
                 hud.log_open = true;
                 self.log(Tone::Error, why.clone());
@@ -290,7 +293,11 @@ impl UiState {
             UiMsg::OpenSettings if hud.running => {}
             UiMsg::OpenSettings => {
                 self.settings_open = true;
-                return Some(UserIntent::FindMicrophones);
+                return Some(UserIntent::FindChoices(self.settings.provider().cli()));
+            }
+            UiMsg::ShowModels(tool) => return Some(UserIntent::FindChoices(Some(tool))),
+            UiMsg::Models(tool, found) => {
+                self.models.insert(tool, found);
             }
             UiMsg::Microphones(found) => self.microphones = Some(found),
             UiMsg::CloseSettings => self.settings_open = false,
@@ -349,7 +356,6 @@ impl UiState {
 
     fn submit(&mut self) -> Option<UserIntent> {
         if self.hud.voice != Voice::Off && !self.hud.running {
-            self.submit_when_heard = true;
             return self.listen(false);
         }
         let text = self.hud.prompt.trim().to_owned();
@@ -854,13 +860,15 @@ mod tests {
     }
 
     #[test]
-    fn a_run_submitted_while_speaking_waits_for_the_words() {
+    fn speech_runs_when_its_words_arrive() {
         let mut ui = ui();
+        ui.update(UiMsg::SetPrompt("In Files,".into()));
         assert_eq!(
             ui.update(UiMsg::HoldVoice(true)),
             Some(UserIntent::Voice(true))
         );
         assert_eq!(ui.update(UiMsg::HoldVoice(true)), None);
+        // Run ends the recording early; so does letting go of the key.
         assert_eq!(ui.update(UiMsg::Submit), Some(UserIntent::Voice(false)));
         assert_eq!(ui.update(UiMsg::HoldVoice(false)), None, "already released");
         let Some(UserIntent::Run { request, .. }) =
@@ -868,14 +876,25 @@ mod tests {
         else {
             panic!("the words start the run");
         };
-        assert_eq!(request.text, "click save");
+        assert_eq!(request.text, "In Files, click save");
+    }
 
-        ui.end_run();
+    #[test]
+    fn speech_that_cannot_run_is_kept_and_silence_runs_nothing() {
+        let mut ui = ui();
+        ui.update(UiMsg::SetPrompt("typed".into()));
+        assert_eq!(ui.update(UiMsg::Transcript("  ".into())), None);
         ui.update(UiMsg::ToggleVoice);
-        ui.update(UiMsg::Submit);
         ui.update(UiMsg::VoiceFailed("No microphone".into()));
         assert!(ui.hud.log_open && ui.hud.log.back().unwrap().text == "No microphone");
-        assert_eq!(ui.update(UiMsg::Transcript("late".into())), None);
+
+        ui.update(UiMsg::OpenSettings);
+        assert_eq!(ui.update(UiMsg::Transcript("words".into())), None);
+        assert_eq!(ui.hud.prompt, "typed words");
+        assert_eq!(ui.hud.status.text, "Close Settings first");
+        ui.update(UiMsg::CloseSettings);
+        assert!(ui.update(UiMsg::Submit).is_some());
+        assert_eq!(ui.update(UiMsg::Transcript("during a run".into())), None);
     }
 
     #[test]
@@ -884,7 +903,7 @@ mod tests {
         ui.update(UiMsg::SetPrompt("go".into()));
         assert_eq!(
             ui.update(UiMsg::OpenSettings),
-            Some(UserIntent::FindMicrophones)
+            Some(UserIntent::FindChoices(None))
         );
         assert_eq!(ui.update(UiMsg::Submit), None);
         ui.update(UiMsg::CloseSettings);

@@ -1,5 +1,5 @@
 //! LLM providers: OpenAI-compatible Chat Completions (streaming), Anthropic
-//! Messages (streaming), `claude` / `codex` CLI subprocesses, and a scripted fake
+//! Messages (streaming), `claude` / `codex` / `opencode` CLI subprocesses, and a scripted fake
 //! for deterministic tests.
 
 use crate::compositor::StrokeMeta;
@@ -110,6 +110,27 @@ pub fn provider_from_config(config: &ProviderConfig) -> Box<dyn LlmProvider> {
 }
 
 /// The observation block sent with each turn.
+impl TurnRequest {
+    /// The pictures to send with [`observation_text`], in its order, each with a file name.
+    fn pictures(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        let annotated = self.annotated_jpeg.as_deref().unwrap_or_default();
+        [
+            ("clean.jpg", self.clean_jpeg.as_slice()),
+            ("annotated.jpg", annotated),
+        ]
+        .into_iter()
+        .filter(|(_, jpeg)| !jpeg.is_empty())
+    }
+}
+
+fn anthropic_image(jpeg: &[u8]) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": data}
+    })
+}
+
 pub fn observation_text(req: &TurnRequest) -> String {
     let mut text = String::from("Current observation:\n");
     text.push_str(req.ax_summary.trim());
@@ -242,28 +263,7 @@ fn anthropic_messages(req: &TurnRequest) -> Vec<Value> {
         })
         .collect();
     let mut blocks = vec![json!({"type": "text", "text": observation_text(req)})];
-    if !req.clean_jpeg.is_empty() {
-        blocks.push(json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": base64::engine::general_purpose::STANDARD.encode(&req.clean_jpeg)
-            }
-        }));
-    }
-    if let Some(annotated) = &req.annotated_jpeg
-        && !annotated.is_empty()
-    {
-        blocks.push(json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": base64::engine::general_purpose::STANDARD.encode(annotated)
-            }
-        }));
-    }
+    blocks.extend(req.pictures().map(|(_, jpeg)| anthropic_image(jpeg)));
     if let Some(last) = messages.last_mut()
         && last.get("role").and_then(Value::as_str) == Some("user")
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
@@ -579,13 +579,21 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
-/// `claude` or `codex` CLI subprocess provider.
+/// A coding agent's CLI, used only as a model.
+///
+/// Whatever is on the screen reaches the prompt, so a page can try to give it orders. It gets
+/// no tools of its own: only Kite may act, through its safety gate.
 pub struct CliProvider {
     tool: CliTool,
     model: Option<String>,
 }
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
+const CLI_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An agent that may do nothing, in a session that is never shared. Added to the user's own
+/// configuration for one process, so their accounts and models still work.
+const OPENCODE_CONFIG: &str = r#"{"share":"disabled","agent":{"kite":{"mode":"primary","prompt":"You control a desktop only through the JSON you answer with.","permission":{"*":"deny"}}}}"#;
 
 impl CliProvider {
     pub fn new(tool: CliTool, model: Option<String>) -> Self {
@@ -600,7 +608,7 @@ impl CliProvider {
         self.model.as_deref()
     }
 
-    fn prompt(&self, request: &TurnRequest, images: &[PathBuf]) -> String {
+    fn prompt(&self, request: &TurnRequest) -> String {
         let mut prompt = String::new();
         prompt.push_str(request.system.trim_end());
         prompt.push_str("\n\nConversation:\n");
@@ -613,12 +621,6 @@ impl CliProvider {
         }
         prompt.push('\n');
         prompt.push_str(&observation_text(request));
-        if !images.is_empty() {
-            prompt.push_str("\nScreenshot files on disk:\n");
-            for (i, path) in images.iter().enumerate() {
-                prompt.push_str(&format!("  {}: {}\n", i + 1, path.display()));
-            }
-        }
         prompt.push_str(
             "\nRespond with ONLY one JSON object of the form {\"actions\":[...]} matching the emit_actions schema. \
              Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done. \
@@ -629,6 +631,59 @@ impl CliProvider {
         prompt.push('\n');
         prompt
     }
+
+    /// The command and what it reads from stdin. The prompt never goes in the arguments, which
+    /// other users of the machine can list.
+    fn command(
+        &self,
+        request: &TurnRequest,
+        dir: &Path,
+    ) -> Result<(Command, String), ProviderError> {
+        let mut command = Command::new(self.tool.program());
+        // Away from any project, whose instructions and settings these tools would load.
+        command.current_dir(dir);
+        let mut input = self.prompt(request);
+        match self.tool {
+            CliTool::Claude => {
+                command.args(["--print", "--verbose", "--no-session-persistence"]);
+                command.args(["--input-format", "stream-json"]);
+                command.args(["--output-format", "stream-json"]);
+                command.args(["--tools", "", "--strict-mcp-config"]);
+                let mut content = vec![json!({"type": "text", "text": input})];
+                content.extend(request.pictures().map(|(_, jpeg)| anthropic_image(jpeg)));
+                let message = json!({"role": "user", "content": content});
+                input = json!({"type": "user", "message": message}).to_string() + "\n";
+            }
+            CliTool::Codex => {
+                command.args(["exec", "--skip-git-repo-check", "--ephemeral"]);
+                // The user's configuration can add tools that act, and lift the sandbox.
+                command.args(["--ignore-user-config", "--sandbox", "read-only"]);
+                for feature in ["shell_tool", "apps", "plugins", "multi_agent"] {
+                    command.args(["--disable", feature]);
+                }
+                for path in write_pictures(request, dir)? {
+                    command.arg("--image").arg(path);
+                }
+            }
+            CliTool::OpenCode => {
+                command.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG);
+                // The background service would not see that configuration.
+                command.args(["run", "--standalone", "--agent", "kite", "--format", "json"]);
+                command.args(["--archived", "--title", "Kite", "--session"]);
+                command.arg(opencode_session(dir));
+                for path in write_pictures(request, dir)? {
+                    command.arg("--file").arg(path);
+                }
+            }
+        }
+        if let Some(model) = &self.model {
+            command.arg("--model").arg(model);
+        }
+        if self.tool == CliTool::Codex {
+            command.arg("-");
+        }
+        Ok((command, input))
+    }
 }
 
 impl LlmProvider for CliProvider {
@@ -636,46 +691,20 @@ impl LlmProvider for CliProvider {
         &'a self,
         request: &TurnRequest,
     ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
-        let temp = tempfile::tempdir()
+        let temp = tempfile::Builder::new()
+            .prefix("kite")
+            .tempdir()
             .map_err(|err| ProviderError::Cli(format!("cannot create temp dir: {err}")))?;
-        let mut images = Vec::new();
-        if !request.clean_jpeg.is_empty() {
-            let path = temp.path().join("clean.jpg");
-            write_private(&path, &request.clean_jpeg)?;
-            images.push(path);
+        let (command, input) = self.command(request, temp.path())?;
+        let output = run_cli(self.tool, command, Some(&input), CLI_TIMEOUT);
+        if self.tool == CliTool::OpenCode {
+            // It saves every session, screenshots included, and has no option not to.
+            let mut delete = Command::new(self.tool.program());
+            delete.args(["session", "delete", "--standalone"]);
+            delete.arg(opencode_session(temp.path()));
+            let _ = run_cli(self.tool, delete, None, CLI_LIST_TIMEOUT);
         }
-        if let Some(annotated) = &request.annotated_jpeg
-            && !annotated.is_empty()
-        {
-            let path = temp.path().join("annotated.jpg");
-            write_private(&path, annotated)?;
-            images.push(path);
-        }
-        let prompt = self.prompt(request, &images);
-        let stdout = match self.tool {
-            CliTool::Claude => {
-                let mut command = Command::new("claude");
-                command.arg("--print").arg("--output-format").arg("json");
-                if let Some(model) = &self.model {
-                    command.arg("--model").arg(model);
-                }
-                run_cli_command(command, Some(&prompt), CLI_TIMEOUT)?
-            }
-            CliTool::Codex => {
-                let mut command = Command::new("codex");
-                command.arg("exec");
-                if let Some(model) = &self.model {
-                    command.arg("--model").arg(model);
-                }
-                command.arg("--skip-git-repo-check");
-                command.arg(&prompt);
-                if let Ok(cwd) = std::env::current_dir() {
-                    command.current_dir(cwd);
-                }
-                run_cli_command(command, None, CLI_TIMEOUT)?
-            }
-        };
-        let text = unwrap_cli_output(&stdout);
+        let text = cli_reply(self.tool, &output?);
         if text.trim().is_empty() {
             return Err(ProviderError::Cli(format!(
                 "{} produced no output",
@@ -686,6 +715,58 @@ impl LlmProvider for CliProvider {
         let results = events_into_results(events);
         Ok(Box::new(results.into_iter()))
     }
+}
+
+/// The models a CLI offers, by the names its `--model` takes.
+pub fn cli_models(tool: CliTool) -> Result<Vec<String>, ProviderError> {
+    let mut command = Command::new(tool.program());
+    match tool {
+        // Claude Code cannot list models; these names always mean the latest of each.
+        CliTool::Claude => return Ok(["fable", "opus", "sonnet", "haiku"].map(Into::into).into()),
+        CliTool::Codex => command.args(["debug", "models"]),
+        CliTool::OpenCode => command.args(["models", "--standalone"]),
+    };
+    let output = run_cli(tool, command, None, CLI_LIST_TIMEOUT)?;
+    let models = if tool == CliTool::Codex {
+        codex_models(&output)?
+    } else {
+        output.lines().map(|l| l.trim().to_owned()).collect()
+    };
+    Ok(models.into_iter().filter(|m| !m.is_empty()).collect())
+}
+
+fn codex_models(catalogue: &str) -> Result<Vec<String>, ProviderError> {
+    #[derive(Deserialize)]
+    struct Catalogue {
+        models: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        slug: String,
+        #[serde(default)]
+        visibility: String,
+    }
+    let catalogue: Catalogue = serde_json::from_str(catalogue)
+        .map_err(|err| ProviderError::Cli(format!("cannot read codex's models: {err}")))?;
+    let visible = catalogue
+        .models
+        .into_iter()
+        .filter(|m| m.visibility != "hide");
+    Ok(visible.map(|m| m.slug).collect())
+}
+
+/// Kite picks the session's id, so it can delete the session however the run ended.
+fn opencode_session(dir: &Path) -> String {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    format!("ses_{name}")
+}
+
+fn write_pictures(request: &TurnRequest, dir: &Path) -> Result<Vec<PathBuf>, ProviderError> {
+    let write = |(name, jpeg): (&str, &[u8])| {
+        let path = dir.join(name);
+        write_private(&path, jpeg).map(|()| path)
+    };
+    request.pictures().map(write).collect()
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ProviderError> {
@@ -704,24 +785,35 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn unwrap_cli_output(stdout: &str) -> String {
-    let trimmed = stdout.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        for key in ["result", "text", "content"] {
-            if let Some(text) = value.get(key).and_then(Value::as_str) {
-                return text.to_owned();
-            }
-        }
+/// The model's answer, or the CLI's error, in what it printed.
+fn cli_reply(tool: CliTool, stdout: &str) -> String {
+    let events = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    match tool {
+        CliTool::Codex => stdout.trim().to_owned(),
+        CliTool::Claude => events
+            .filter_map(|event| text(&event["result"]))
+            .next_back()
+            .unwrap_or_default(),
+        CliTool::OpenCode => events
+            .filter_map(|event| match event["type"].as_str() {
+                Some("text") => text(&event["part"]["text"]),
+                Some("error") => text(&event["error"]["message"]),
+                _ => None,
+            })
+            .collect(),
     }
-    trimmed.to_owned()
 }
 
-fn run_cli_command(
+fn run_cli(
+    tool: CliTool,
     mut command: Command,
     stdin: Option<&str>,
     timeout: Duration,
 ) -> Result<String, ProviderError> {
-    let name = command.get_program().to_string_lossy().into_owned();
+    let name = tool.program();
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -779,11 +871,12 @@ fn run_cli_command(
     let stderr = err_thread.join().unwrap_or_default();
     let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
     if !status.success() {
+        // Codex starts with a banner and ends with the error.
         let stderr_text = String::from_utf8_lossy(&stderr);
-        let detail = if stderr_text.trim().is_empty() {
-            stdout_text
-        } else {
-            stderr_text.into_owned()
+        let last_line = stderr_text.lines().rfind(|line| !line.trim().is_empty());
+        let detail = match (tool, cli_reply(tool, &stdout_text)) {
+            (CliTool::Claude | CliTool::OpenCode, reply) if !reply.is_empty() => reply,
+            _ => last_line.unwrap_or(&stdout_text).to_owned(),
         };
         return Err(ProviderError::Cli(format!(
             "{name} failed ({status}): {}",
@@ -1013,9 +1106,64 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_claude_json_envelope() {
-        let envelope = json!({"type": "result", "result": "{\"actions\":[]}"}).to_string();
-        assert_eq!(unwrap_cli_output(&envelope), "{\"actions\":[]}");
-        assert_eq!(unwrap_cli_output("plain text"), "plain text");
+    fn a_cli_gets_the_pictures_but_no_way_to_act() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = |tool| {
+            let dir = tempfile::tempdir_in(&dir).unwrap();
+            let (command, input) = CliProvider::new(tool, Some("m".into()))
+                .command(&request(), dir.path())
+                .unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                !args.concat().contains("click save"),
+                "{tool:?} shows the prompt in ps"
+            );
+            assert!(input.contains("click save"));
+            let pictures = args.iter().filter(|a| a.ends_with(".jpg"));
+            assert!(pictures.clone().all(|p| Path::new(p).starts_with(&dir)));
+            (args.join(" "), input, pictures.count())
+        };
+
+        let (args, input, _) = started(CliTool::Claude);
+        assert!(args.contains("--tools  --strict-mcp-config") && args.ends_with("--model m"));
+        let message: Value = serde_json::from_str(&input).unwrap();
+        let content = message["message"]["content"].as_array().unwrap();
+        assert_eq!(content.iter().filter(|c| c["type"] == "image").count(), 2);
+
+        let (args, _, pictures) = started(CliTool::Codex);
+        assert!(args.contains("--ignore-user-config --sandbox read-only --disable shell_tool"));
+        assert!(args.ends_with("--model m -") && pictures == 2);
+
+        let (args, _, pictures) = started(CliTool::OpenCode);
+        assert!(args.contains("--standalone --agent kite") && pictures == 2);
+        let config: Value = serde_json::from_str(OPENCODE_CONFIG).unwrap();
+        assert_eq!(config["agent"]["kite"]["permission"], json!({"*": "deny"}));
+    }
+
+    #[test]
+    fn reads_each_clis_answer_error_and_models() {
+        let claude = concat!(
+            "{\"type\":\"system\"}\n",
+            "{\"type\":\"result\",\"result\":\"{\\\"actions\\\":[]}\"}\n"
+        );
+        assert_eq!(cli_reply(CliTool::Claude, claude), "{\"actions\":[]}");
+        assert_eq!(cli_reply(CliTool::Codex, " answer\n"), "answer");
+        let opencode = concat!(
+            "{\"type\":\"step_start\",\"part\":{\"type\":\"step-start\"}}\n",
+            "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"answer\"}}\n"
+        );
+        assert_eq!(cli_reply(CliTool::OpenCode, opencode), "answer");
+        let failed = "{\"type\":\"error\",\"error\":{\"message\":\"Model unavailable: a/b\"}}";
+        assert_eq!(
+            cli_reply(CliTool::OpenCode, failed),
+            "Model unavailable: a/b"
+        );
+
+        let catalogue =
+            r#"{"models":[{"slug":"a","visibility":"list"},{"slug":"b","visibility":"hide"}]}"#;
+        assert_eq!(codex_models(catalogue).unwrap(), ["a"]);
     }
 }
