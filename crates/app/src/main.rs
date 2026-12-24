@@ -190,7 +190,8 @@ fn main() -> ExitCode {
 }
 
 fn doctor(json: bool) -> Result<(), Box<dyn Error>> {
-    let found = kite_platform::detect_platform().capabilities;
+    let mut found = kite_platform::detect_platform().capabilities;
+    found.checks.push(voice::check(BrainConfig::load()));
     if json {
         println!("{}", serde_json::to_string_pretty(&found)?);
     } else {

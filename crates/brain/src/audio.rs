@@ -1,7 +1,7 @@
 //! Microphone capture to a private 16 kHz mono WAV and OpenAI-compatible
 //! `/audio/transcriptions` speech-to-text.
 
-use crate::config::SttConfig;
+use crate::config::{Microphone, SttConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use kite_core::os::{PlatformError, Result as OsResult, SttProvider};
@@ -16,8 +16,14 @@ pub const DEFAULT_SPEECH_RMS: f32 = 0.01;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
-    #[error("no microphone input device is available")]
+    #[error("no microphone found")]
     NoInputDevice,
+    #[error("{0} is not connected. Choose another microphone in Settings")]
+    MissingMicrophone(String),
+    #[error("cannot use {name}: {error}")]
+    Unusable { name: String, error: cpal::Error },
+    #[error("cannot list microphones: {0}")]
+    List(cpal::Error),
     #[error("unsupported audio sample format: {0}")]
     UnsupportedFormat(String),
     #[error("audio stream error: {0}")]
@@ -134,9 +140,41 @@ pub fn wav_bytes_16k(samples: &[f32]) -> Result<Vec<u8>, AudioError> {
     Ok(cursor.into_inner())
 }
 
+/// The microphones to choose from. It asks the sound server, so it can take a moment.
+pub fn microphones() -> Result<Vec<Microphone>, AudioError> {
+    let devices = cpal::default_host()
+        .input_devices()
+        .map_err(AudioError::List)?;
+    Ok(devices
+        .filter_map(|device| describe(&device))
+        .filter(|microphone| is_microphone(&microphone.id))
+        .collect())
+}
+
+fn describe(device: &cpal::Device) -> Option<Microphone> {
+    Some(Microphone {
+        id: device.id().ok()?.to_string(),
+        name: device.description().ok()?.name().to_owned(),
+    })
+}
+
+fn is_pulseaudio(id: &str) -> bool {
+    id.starts_with("pulseaudio:")
+}
+
+/// Leaves out monitors, which record what the speakers play. Without a sound server, ALSA lists
+/// each card many times over, next to plugins; this one entry per card converts formats.
+fn is_microphone(id: &str) -> bool {
+    match id.strip_prefix("alsa:") {
+        Some(pcm) => pcm.starts_with("sysdefault:CARD="),
+        None => !id.ends_with(".monitor"),
+    }
+}
+
 /// Live microphone recorder. Input is downmixed to mono, resampled to 16 kHz and
 /// written to a private temporary WAV on [`MicRecorder::stop`].
 pub struct MicRecorder {
+    name: String,
     device: cpal::Device,
     config: cpal::SupportedStreamConfig,
     stream: Option<cpal::Stream>,
@@ -167,7 +205,12 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels() as usize;
-    let stream_config: cpal::StreamConfig = (*config).into();
+    let mut stream_config: cpal::StreamConfig = (*config).into();
+    // By default a PulseAudio server takes two seconds to start and hands over up to 0.7 s at a
+    // time, so the last words would be missing.
+    if device.id().is_ok_and(|id| is_pulseaudio(&id.to_string())) {
+        stream_config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate() / 50);
+    }
     let err_fn = |err| eprintln!("kite audio: input stream error: {err}");
     device
         .build_input_stream(
@@ -180,23 +223,42 @@ where
 }
 
 impl MicRecorder {
-    pub fn new() -> Result<Self, AudioError> {
+    /// Without a `choice`, the desktop's default input at this moment. Nothing is recorded yet.
+    pub fn new(choice: Option<&Microphone>) -> Result<Self, AudioError> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or(AudioError::NoInputDevice)?;
-        if !device.supports_input() {
+        let device = match choice {
+            Some(choice) => choice
+                .id
+                .parse()
+                .ok()
+                .and_then(|id| host.device_by_id(&id))
+                .ok_or_else(|| AudioError::MissingMicrophone(choice.label().to_owned()))?,
+            None => host
+                .default_input_device()
+                .ok_or(AudioError::NoInputDevice)?,
+        };
+        let found = describe(&device).ok_or(AudioError::NoInputDevice)?;
+        // With no microphone at all, the server's default can be a monitor of the speakers.
+        if choice.is_none() && found.id.ends_with(".monitor") {
             return Err(AudioError::NoInputDevice);
         }
-        let config = device
-            .default_input_config()
-            .map_err(|err| AudioError::Stream(err.to_string()))?;
+        let name = found.name;
+        // The real test. `supports_input()` is false for ALSA's default device even when it works.
+        let config = match device.default_input_config() {
+            Ok(config) => config,
+            Err(error) => return Err(AudioError::Unusable { name, error }),
+        };
         Ok(Self {
+            name,
             device,
             config,
             stream: None,
             samples: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -224,6 +286,7 @@ impl MicRecorder {
             SampleFormat::F32 => build_stream::<f32>(&self.device, &self.config, samples)?,
             SampleFormat::I16 => build_stream::<i16>(&self.device, &self.config, samples)?,
             SampleFormat::U16 => build_stream::<u16>(&self.device, &self.config, samples)?,
+            SampleFormat::I24 => build_stream::<cpal::I24>(&self.device, &self.config, samples)?,
             SampleFormat::I32 => build_stream::<i32>(&self.device, &self.config, samples)?,
             SampleFormat::I8 => build_stream::<i8>(&self.device, &self.config, samples)?,
             SampleFormat::U8 => build_stream::<u8>(&self.device, &self.config, samples)?,
@@ -406,6 +469,30 @@ mod tests {
         assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert_eq!(resample_mono(&[1.0, 2.0], 16_000, 16_000), vec![1.0, 2.0]);
         assert!(resample_mono(&[], 48_000, 16_000).is_empty());
+    }
+
+    #[test]
+    fn the_picker_offers_microphones_only() {
+        for id in ["pulseaudio:alsa_input.usb-X.mono", "alsa:sysdefault:CARD=X"] {
+            assert!(is_microphone(id), "{id}");
+        }
+        for id in [
+            "pulseaudio:alsa_output.hdmi.monitor",
+            "alsa:null",
+            "alsa:hw:CARD=X,DEV=0",
+        ] {
+            assert!(!is_microphone(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_missing_microphone_is_named_and_never_replaced() {
+        let gone = Microphone {
+            id: "pulseaudio:kite-test-not-there".into(),
+            name: "Desk mic".into(),
+        };
+        let error = MicRecorder::new(Some(&gone)).err().unwrap().to_string();
+        assert!(error.starts_with("Desk mic is not connected"), "{error}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::stop::StopSwitch;
 use crate::voice::{self, Listen};
 use crate::{GuiArgs, gate, platform, provider};
+use kite_brain::audio::microphones;
 use kite_brain::config::{BrainConfig, HotkeyConfig};
 use kite_brain::provider::LlmProvider;
 use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent};
@@ -92,12 +93,19 @@ impl Kite {
                 UserIntent::ApproveCountdown => {}
                 UserIntent::Voice(on) => {
                     let _ = voice.send(if on {
-                        Listen::Start(self.config.stt.clone())
+                        Listen::Start(self.config.stt.clone(), self.config.microphone.clone())
                     } else {
                         Listen::Stop
                     });
                 }
-                UserIntent::SaveSettings(config) => self.save(config),
+                UserIntent::FindMicrophones => {
+                    let ui = self.ui.clone();
+                    thread::spawn(move || {
+                        let found = microphones().map_err(|e| e.to_string());
+                        ui.dispatch(UiMsg::Microphones(found));
+                    });
+                }
+                UserIntent::SaveSettings(config) => self.save(*config),
                 UserIntent::Import(package) => import(&self.ui, &self.displays, &package),
                 UserIntent::Quit => self.ui.quit(),
             }

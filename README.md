@@ -71,6 +71,10 @@ api_key_env = "MY_API_KEY"              # the variable's name, never the key
 [stt]
 type = "hex_cli"                        # or "openai_compat", "disabled"
 
+[microphone]                            # leave out to follow the desktop's default
+id = "pulseaudio:alsa_input.usb-X.mono" # choose it in Settings, which writes this
+name = "Desk microphone"
+
 [hotkeys]                               # restart Kite after changing these
 open = "Super+Alt+A"
 ```
@@ -81,6 +85,16 @@ memory files (`user.md`, `instructions.md`, `memory.md`) and `history.jsonl` tim
 `~/.config/kite/memory`. Providers: OpenAI-compatible (OpenAI, OpenRouter, Ollama, DeepSeek,
 CLIProxyAPI), Anthropic, and the `claude` / `codex` CLIs. STT: local `hex` (Parakeet) or any
 OpenAI-compatible `/v1/audio/transcriptions` server.
+
+### Speech
+
+Kite records from the desktop's default microphone, or from the one chosen under Speech in Settings.
+A chosen microphone that is unplugged is reported, never swapped for another. `kite doctor` shows which
+one would be used, without recording. If Kite "heard nothing", check whether that microphone is muted;
+Kite does not change your audio settings.
+
+On Linux, microphones come from PulseAudio or PipeWire's `pipewire-pulse`. Without either, Kite uses ALSA
+and lists one entry per sound card.
 
 `cargo test --workspace` runs offline on any OS. `scripts/live-wayland-test.sh` drives a real GTK
 window inside a throwaway headless compositor, without touching your own desktop.
@@ -94,6 +108,7 @@ hidden. The default provider is a local server, so nothing leaves the machine un
 ## Not tested yet
 
 - Kite ran on isolated Hyprland 0.57.2 and labwc, not on a daily desktop: several or scaled displays,
-  physical mouse and keyboard takeover, the microphone and real models are untested in the overlay.
+  physical mouse and keyboard takeover and real models are untested in the overlay.
+- Recording was tested with virtual PipeWire microphones, not with a real one.
 - Displays plugged in while Kite runs get no overlay until it restarts.
 - macOS and Windows backends are stubs. Portal sessions are not implemented.

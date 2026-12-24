@@ -1,6 +1,7 @@
 //! Rune-free UI state: one reducer for user input ([`UiState::update`]) and one for
 //! agent progress ([`UiState::apply_run_event`]), plus display-local geometry.
 
+use kite_brain::config::Microphone;
 use kite_brain::runner::{AgentRequest, RunEvent};
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
@@ -112,6 +113,8 @@ pub struct UiState {
     pub scene: OverlayScene,
     pub settings: SettingsDraft,
     pub settings_open: bool,
+    /// The microphones to choose from, or why they are unknown. None until the first answer.
+    pub microphones: Option<Result<Vec<Microphone>, String>>,
     /// Everything is drawn fully transparent, so a screenshot does not contain Kite.
     pub capturing: bool,
     /// Global keys that stop the agent right now, the easiest last. The countdown names one,
@@ -162,6 +165,8 @@ pub enum UiMsg {
     RunNow,
     OpenSettings,
     CloseSettings,
+    /// The answer to [`UserIntent::FindMicrophones`].
+    Microphones(Result<Vec<Microphone>, String>),
     Quit,
     SaveSettings(Box<SettingsDraft>),
 }
@@ -183,7 +188,9 @@ pub enum UserIntent {
     Import(PathBuf),
     /// The user approved early. `SafetyGate::confirm` still refuses before its deadline.
     ApproveCountdown,
-    SaveSettings(kite_brain::config::BrainConfig),
+    /// List the microphones and answer with [`UiMsg::Microphones`].
+    FindMicrophones,
+    SaveSettings(Box<kite_brain::config::BrainConfig>),
     Quit,
 }
 
@@ -194,6 +201,7 @@ impl UiState {
             scene: OverlayScene::default(),
             settings,
             settings_open: false,
+            microphones: None,
             capturing: false,
             stop_keys: Vec::new(),
             submit_when_heard: false,
@@ -233,6 +241,9 @@ impl UiState {
             UiMsg::VoiceFailed(why) => {
                 hud.voice = Voice::Off;
                 self.submit_when_heard = false;
+                // The status line is too short to say what to do about it.
+                hud.log_open = true;
+                self.log(Tone::Error, why.clone());
                 self.set_status(Tone::Error, why);
             }
             UiMsg::TogglePen => hud.pen_active = !hud.pen_active && !hud.running,
@@ -276,13 +287,18 @@ impl UiState {
                 return Some(UserIntent::ApproveCountdown);
             }
             // An ordinary window, so unlike the overlay it would be in the agent's screenshots.
-            UiMsg::OpenSettings => self.settings_open = !hud.running,
+            UiMsg::OpenSettings if hud.running => {}
+            UiMsg::OpenSettings => {
+                self.settings_open = true;
+                return Some(UserIntent::FindMicrophones);
+            }
+            UiMsg::Microphones(found) => self.microphones = Some(found),
             UiMsg::CloseSettings => self.settings_open = false,
             UiMsg::Quit => return Some(UserIntent::Quit),
             UiMsg::SaveSettings(draft) => {
                 let config = draft.to_config().ok()?;
                 self.settings = *draft;
-                return Some(UserIntent::SaveSettings(config));
+                return Some(UserIntent::SaveSettings(Box::new(config)));
             }
         }
         None
@@ -858,6 +874,7 @@ mod tests {
         ui.update(UiMsg::ToggleVoice);
         ui.update(UiMsg::Submit);
         ui.update(UiMsg::VoiceFailed("No microphone".into()));
+        assert!(ui.hud.log_open && ui.hud.log.back().unwrap().text == "No microphone");
         assert_eq!(ui.update(UiMsg::Transcript("late".into())), None);
     }
 
@@ -865,7 +882,10 @@ mod tests {
     fn settings_and_runs_exclude_each_other() {
         let mut ui = ui();
         ui.update(UiMsg::SetPrompt("go".into()));
-        ui.update(UiMsg::OpenSettings);
+        assert_eq!(
+            ui.update(UiMsg::OpenSettings),
+            Some(UserIntent::FindMicrophones)
+        );
         assert_eq!(ui.update(UiMsg::Submit), None);
         ui.update(UiMsg::CloseSettings);
         assert!(ui.update(UiMsg::Submit).is_some());

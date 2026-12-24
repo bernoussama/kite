@@ -23,7 +23,14 @@ fn check(scene: &str, dir: &Path) {
         "hud-orb" => &["Open Kite"],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
         "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
-        "settings" => &["Base URL", "Transcription", "Screenshot width"],
+        "settings" => &[
+            "Base URL",
+            "Transcription",
+            "System default",
+            "GM7 Mono",
+            "Conference Speakerphone (not connected)",
+            "Screenshot width",
+        ],
         other => panic!("no expectations for {other}"),
     };
     let png = dir.join(format!("{scene}.png"));

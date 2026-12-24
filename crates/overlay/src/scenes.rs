@@ -6,7 +6,7 @@ use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
 use crate::state::{HudForm, StrokeDraft, UiMsg, UiState};
 use crate::theme;
-use kite_brain::config::BrainConfig;
+use kite_brain::config::{BrainConfig, Microphone};
 use kite_brain::runner::RunEvent;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
@@ -62,6 +62,7 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
                 .try_run()
         }
         "settings" => {
+            hub.change(|ui| ui.microphones = Some(Ok(microphones())));
             let spec = AppSpec::without_init("Settings", settings::WINDOW, settings::view);
             App::new_with(spec, move || SettingsView::new(hub))
                 .args(flags.to_vec())
@@ -78,10 +79,28 @@ fn hub() -> Hub {
     // The default memory folder depends on whose machine this is.
     let config = BrainConfig {
         memory_dir: "/home/kite/.local/share/kite/memory".into(),
+        microphone: Some(microphone("Conference Speakerphone")),
         ..BrainConfig::default()
     };
     // Nothing listens: a scene only shows state.
     Hub::new(&config, vec![display()]).0
+}
+
+fn microphone(name: &str) -> Microphone {
+    Microphone {
+        id: format!("pulseaudio:{name}"),
+        name: name.into(),
+    }
+}
+
+/// Without the chosen one, which is therefore unplugged.
+fn microphones() -> Vec<Microphone> {
+    [
+        "GM7 Mono",
+        "Alder Lake PCH-P High Definition Audio Controller Headset Stereo Microphone, Analog Input",
+    ]
+    .map(microphone)
+    .into()
 }
 
 fn bar(ui: &mut UiState) {

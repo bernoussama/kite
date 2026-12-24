@@ -1,7 +1,7 @@
 //! Colours, icons and the few controls every surface shares.
 
 use crate::state::UiState;
-use rune::{Color, Cursor, El, Icon, TextStyle, el, icon, row, text};
+use rune::{Color, Cursor, El, Icon, TextStyle, col, el, icon, row, text};
 
 /// An sRGB colour. Rune's `Color` holds linear light.
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -113,8 +113,8 @@ pub fn shown(ui: &UiState) -> f32 {
     if ui.capturing { 0.0 } else { 1.0 }
 }
 
-fn control(key: &'static str) -> El {
-    el().key(key)
+fn control(key: impl Into<String>) -> El {
+    el().key(key.into())
         .role("button")
         .focusable(true)
         .focus_ring(2.0, 2.0, ACCENT)
@@ -156,7 +156,13 @@ pub fn icon_button(key: &'static str, label: &'static str, i: &'static Icon, on:
 }
 
 /// One choice of a single-select row. The caller adds the press handler.
-pub fn choice(key: &'static str, label: &'static str, selected: bool, enabled: bool) -> El {
+pub fn choice(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    enabled: bool,
+) -> El {
+    let label = label.into();
     let color = match (selected, enabled) {
         (true, _) => ON_ACCENT,
         (false, true) => TEXT,
@@ -164,13 +170,13 @@ pub fn choice(key: &'static str, label: &'static str, selected: bool, enabled: b
     };
     let choice = control(key)
         .role("radio")
-        .label(label)
+        .label(label.clone())
         .checked(selected)
         .disabled(!enabled)
         .h(30.0)
         .px(12.0)
         .radius(6.0)
-        .child(text(label).font(SMALL).color(color));
+        .child(text(label).font(SMALL).color(color).truncate());
     if selected {
         choice.fill(ACCENT)
     } else {
@@ -179,8 +185,17 @@ pub fn choice(key: &'static str, label: &'static str, selected: bool, enabled: b
 }
 
 pub fn choices(label: &'static str, items: impl IntoIterator<Item = El>) -> El {
-    row()
-        .role("radiogroup")
+    group(row(), label, items)
+}
+
+/// Choices one below the other, for names of any length.
+pub fn choice_list(label: &'static str, items: impl IntoIterator<Item = El>) -> El {
+    let items = items.into_iter().map(|item| item.w_full().justify_start());
+    group(col().grow(1.0).min_w(0.0), label, items)
+}
+
+fn group(base: El, label: &'static str, items: impl IntoIterator<Item = El>) -> El {
+    base.role("radiogroup")
         .label(label)
         .padding(3.0)
         .gap(2.0)

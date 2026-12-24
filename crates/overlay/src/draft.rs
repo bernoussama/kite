@@ -1,6 +1,6 @@
 //! An editable copy of [`BrainConfig`]: every field as the text the user is typing.
 
-use kite_brain::config::{BrainConfig, CliTool, ProviderConfig, SttConfig};
+use kite_brain::config::{BrainConfig, CliTool, Microphone, ProviderConfig, SttConfig};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +81,8 @@ impl Field {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsDraft {
+    /// None follows the desktop's default input.
+    pub microphone: Option<Microphone>,
     /// The configuration being edited; settings the form does not show come from here.
     base: BrainConfig,
     provider: ProviderKind,
@@ -91,6 +93,7 @@ pub struct SettingsDraft {
 impl SettingsDraft {
     pub fn new(config: &BrainConfig) -> Self {
         let mut draft = Self {
+            microphone: config.microphone.clone(),
             base: config.clone(),
             provider: ProviderKind::of(&config.provider),
             stt: SttKind::of(&config.stt),
@@ -261,6 +264,7 @@ impl SettingsDraft {
         Ok(BrainConfig {
             provider,
             stt,
+            microphone: self.microphone.clone(),
             max_turns: number(Field::MaxTurns)? as usize,
             image_max_width: number(Field::ImageMaxWidth)?,
             memory_dir: PathBuf::from(text(Field::MemoryDir)),
@@ -298,6 +302,7 @@ mod tests {
         for toml in [
             "max_tokens = 77\nheadless_deny_confirm = false",
             "max_tokens = 77\n[provider]\ntype = \"anthropic\"\nmodel = \"m\"\n[stt]\ntype = \"disabled\"",
+            "[microphone]\nid = \"pulseaudio:usb\"\nname = \"Desk\"",
             "max_tokens = 77\n[provider]\ntype = \"cli\"\ntool = \"codex\"\n[stt]\ntype = \"openai_compat\"",
         ] {
             let config = BrainConfig::from_toml(toml).unwrap();

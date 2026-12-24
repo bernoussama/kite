@@ -2,13 +2,14 @@
 
 use crate::stt_provider;
 use kite_brain::audio::{DEFAULT_SPEECH_RMS, MicRecorder};
-use kite_brain::config::SttConfig;
+use kite_brain::config::{BrainConfig, Microphone, SttConfig};
+use kite_core::os::{Check, Status};
 use kite_overlay::{OverlayController, UiMsg};
 use std::error::Error;
 use std::sync::mpsc::{Sender, channel};
 
 pub enum Listen {
-    Start(SttConfig),
+    Start(SttConfig, Option<Microphone>),
     Stop,
 }
 
@@ -20,7 +21,7 @@ pub fn start(ui: OverlayController) -> Sender<Listen> {
         let mut recording = None;
         for command in receiver {
             let words = match command {
-                Listen::Start(stt) => match record(&stt) {
+                Listen::Start(stt, microphone) => match record(&stt, microphone.as_ref()) {
                     Ok(recorder) => {
                         recording = Some((recorder, stt));
                         continue;
@@ -41,20 +42,41 @@ pub fn start(ui: OverlayController) -> Sender<Listen> {
     commands
 }
 
-fn record(stt: &SttConfig) -> Result<MicRecorder, Box<dyn Error>> {
+fn record(stt: &SttConfig, microphone: Option<&Microphone>) -> Result<MicRecorder, Box<dyn Error>> {
     if *stt == SttConfig::Disabled {
         return Err("Speech is off. Choose an engine in Settings".into());
     }
-    let mut recorder = MicRecorder::new()?;
+    let mut recorder = MicRecorder::new(microphone)?;
     recorder.start()?;
     Ok(recorder)
 }
 
 fn transcribe(mut recorder: MicRecorder, stt: &SttConfig) -> Result<String, Box<dyn Error>> {
     let recording = recorder.stop()?;
-    drop(recorder);
     if recording.rms < DEFAULT_SPEECH_RMS {
-        return Err("Heard nothing".into());
+        let name = recorder.name();
+        return Err(format!("Heard nothing from {name}. Check whether it is muted").into());
     }
+    drop(recorder);
     Ok(stt_provider(stt).transcribe(recording.path())?)
+}
+
+/// The microphone speech would use, without recording from it.
+pub fn check(config: Result<BrainConfig, impl Error>) -> Check {
+    let found = config.map_err(|e| e.to_string()).and_then(|config| {
+        let recorder = MicRecorder::new(config.microphone.as_ref()).map_err(|e| e.to_string())?;
+        Ok(match config.microphone {
+            Some(_) => recorder.name().to_owned(),
+            None => format!("{} (system default)", recorder.name()),
+        })
+    });
+    let (status, detail) = match found {
+        Ok(name) => (Status::Ok, name),
+        Err(why) => (Status::Missing, why),
+    };
+    Check {
+        name: "microphone".into(),
+        status,
+        detail,
+    }
 }
