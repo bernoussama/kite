@@ -15,14 +15,17 @@ fn snap(args: &[&str]) -> Output {
 
 fn check(scene: &str, dir: &Path) {
     let expected: &[&str] = match scene {
-        "hud-bar" => &[
+        "hud-bar" | "hud-bar-top" => &[
             "Now turn on two-factor sign-in",
             "Type 14 characters",
             "1 mark",
         ],
         "hud-orb" => &["Open Kite"],
         "hud-heard" => &["two-factor sign-in", "Pause listening", "Thinking"],
-        "hud-orb-heard" => &["two-factor sign-in", "Open Kite"],
+        "hud-orb-heard" => &["Open the settings", "Thinking", "Open Kite"],
+        "hud-orb-reply" | "hud-orb-reply-top" => &["shown only once", "Dismiss", "Open Kite"],
+        "hud-orb-error" => &["did not answer in time", "Dismiss"],
+        "hud-orb-countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Open Kite"],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
         "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
         // "luna" is typed, so the other models are not shown.
@@ -35,6 +38,7 @@ fn check(scene: &str, dir: &Path) {
             "Conference Speakerphone (not connected)",
             "Screenshot width",
             "When asked",
+            "Position",
         ],
         other => panic!("no expectations for {other}"),
     };

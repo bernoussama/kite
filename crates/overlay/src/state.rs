@@ -49,12 +49,21 @@ pub enum Voice {
     Transcribing,
 }
 
-/// The last words recognised from speech.
+/// The last words recognised from speech. Empty once a typed request follows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Heard {
     /// Tells one from the next, so each is shown for its own time.
     pub id: u64,
     pub words: String,
+}
+
+/// How the last run ended, in Kite's words, or a problem outside a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// Tells one from the next, so each is shown for its own time.
+    pub id: u64,
+    pub tone: Tone,
+    pub text: String,
 }
 
 /// A destructive action waiting out its countdown.
@@ -79,6 +88,7 @@ pub struct HudState {
     /// Listening all the time. What is said runs without touching anything.
     pub hands_free: bool,
     pub heard: Heard,
+    pub reply: Option<Reply>,
     /// From Run until the application reports the end with [`UiState::end_run`].
     pub running: bool,
     /// The user ended the run, which is still winding down.
@@ -101,6 +111,7 @@ impl Default for HudState {
             voice: Voice::Off,
             hands_free: false,
             heard: Heard::default(),
+            reply: None,
             running: false,
             stopped: false,
             next: None,
@@ -144,6 +155,7 @@ pub struct UiState {
     /// so a key that does not work must not be in here.
     pub stop_keys: Vec<String>,
     countdowns: u64,
+    replies: u64,
 }
 
 /// Words the user said.
@@ -161,6 +173,8 @@ pub enum UiMsg {
     SetMode(RunMode),
     SetPrompt(String),
     ToggleLog,
+    /// Take Kite's reply down.
+    DismissReply,
     ToggleVoice,
     /// Push-to-talk: listen while held.
     HoldVoice(bool),
@@ -247,6 +261,7 @@ impl UiState {
             capturing: false,
             stop_keys: Vec::new(),
             countdowns: 0,
+            replies: 0,
         }
     }
 
@@ -259,8 +274,6 @@ impl UiState {
     pub fn update(&mut self, msg: UiMsg) -> Option<UserIntent> {
         let hud = &mut self.hud;
         match msg {
-            // A pending destructive action must stay visible.
-            UiMsg::SetForm(HudForm::Orb) if hud.countdown.is_some() => {}
             UiMsg::SetForm(form) => {
                 hud.form = form;
                 hud.pen_active &= form == HudForm::Bar;
@@ -269,6 +282,7 @@ impl UiState {
             UiMsg::SetMode(mode) => hud.mode = mode,
             UiMsg::SetPrompt(prompt) => hud.prompt = prompt,
             UiMsg::ToggleLog => hud.log_open = !hud.log_open,
+            UiMsg::DismissReply => hud.reply = None,
             UiMsg::ToggleVoice
                 if hud.hands_free
                     || (hud.voice == Voice::Off && self.settings.listens_always()) =>
@@ -334,7 +348,13 @@ impl UiState {
                     self.scene.strokes.extend(strokes);
                 }
             }
-            UiMsg::Submit => return self.submit(0),
+            UiMsg::Submit => {
+                let intent = self.submit(0);
+                if matches!(intent, Some(UserIntent::Run { .. })) {
+                    self.hud.heard.words.clear();
+                }
+                return intent;
+            }
             UiMsg::Stop | UiMsg::CancelCountdown => return self.stop(),
             UiMsg::Escape if hud.running => return self.stop(),
             UiMsg::Escape if hud.pen_active => hud.pen_active = false,
@@ -412,8 +432,27 @@ impl UiState {
     fn voice_error(&mut self, why: String) {
         // The status line is too short to say what to do about it.
         self.hud.log_open = true;
+        self.fail(why);
+    }
+
+    /// Show a problem. During a run, only its end is a reply.
+    pub fn fail(&mut self, why: impl Into<String>) {
+        let why = why.into();
         self.log(Tone::Error, why.clone());
-        self.set_status(Tone::Error, why);
+        self.set_status(Tone::Error, why.clone());
+        if !self.hud.running {
+            self.hud.heard.words.clear();
+            self.reply(Tone::Error, why);
+        }
+    }
+
+    fn reply(&mut self, tone: Tone, text: String) {
+        self.replies += 1;
+        self.hud.reply = Some(Reply {
+            id: self.replies,
+            tone,
+            text,
+        });
     }
 
     /// Hands-free words run on their own, and never touch what is typed. During a run they wait
@@ -488,6 +527,7 @@ impl UiState {
         self.hud.pen_active = false;
         self.hud.running = true;
         self.hud.stopped = false;
+        self.hud.reply = None;
         self.set_status(Tone::Normal, "Starting");
         UserIntent::Run {
             request,
@@ -518,7 +558,6 @@ impl UiState {
             }
             RunEvent::GuideDraw(commands) => self.scene.draw(commands),
             RunEvent::CountdownStarted { secs, reason } => {
-                self.hud.form = HudForm::Bar;
                 self.hud.pen_active = false;
                 self.countdowns += 1;
                 self.hud.countdown = Some(CountdownBanner {
@@ -559,8 +598,12 @@ impl UiState {
         self.hud.running = false;
         self.hud.countdown = None;
         self.scene.cursor = None;
-        let Speech { words, ms } = self.hud.next.take()?;
-        Some(self.start_run(words.trim().to_owned(), ms))
+        // Whatever ended the run was the last thing to set the status.
+        let LogEntry { tone, text } = self.hud.status.clone();
+        let next = self.hud.next.take();
+        let next = next.map(|Speech { words, ms }| self.start_run(words.trim().to_owned(), ms));
+        self.reply(tone, text);
+        next
     }
 
     pub fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
@@ -970,9 +1013,7 @@ mod tests {
             secs: 5,
             reason: "Delete".into(),
         });
-        assert_eq!(ui.hud.form, HudForm::Bar, "the banner must be visible");
-        ui.update(UiMsg::SetForm(HudForm::Orb));
-        assert_eq!(ui.hud.form, HudForm::Bar, "and stay visible");
+        assert_eq!(ui.hud.form, HudForm::Orb, "it shows beside the orb");
         assert_eq!(ui.hud.countdown.as_ref().unwrap().secs_left, 5);
 
         ui.apply_run_event(&RunEvent::Refused(Refusal::WrongProcess));
@@ -1131,6 +1172,32 @@ mod tests {
             assert!(!ui.hud.hands_free);
             assert_eq!(ui.end_run(), None, "{msg:?}");
         }
+    }
+
+    #[test]
+    fn a_reply_is_how_the_run_ended_not_what_went_wrong_on_the_way() {
+        let reply = |ui: &UiState| ui.hud.reply.clone().map(|r| (r.tone, r.text));
+        let mut draft = ui().settings;
+        draft.hands_free = true;
+        let mut ui = UiState::new(draft);
+        ui.update(UiMsg::Heard(Ok(speech("open the menu"))));
+        ui.apply_run_event(&RunEvent::Error("bad model output".into()));
+        ui.fail("the microphone hiccuped");
+        assert_eq!(reply(&ui), None);
+        ui.update(UiMsg::Heard(Ok(speech("and close it"))));
+        ui.apply_run_event(&RunEvent::Done("Opened.".into()));
+        let done = Some((Tone::Normal, "Opened.".to_owned()));
+        assert!(ui.end_run().is_some());
+        assert_eq!(reply(&ui), done, "still up while the next one runs");
+
+        ui.apply_run_event(&RunEvent::Error("provider failed".into()));
+        assert_eq!(ui.end_run(), None);
+        assert_eq!(reply(&ui), Some((Tone::Error, "provider failed".into())));
+
+        ui.update(UiMsg::SetPrompt("typed".into()));
+        assert!(ui.update(UiMsg::Submit).is_some());
+        assert_eq!(reply(&ui), None);
+        assert_eq!(ui.hud.heard.words, "", "nobody said the typed request");
     }
 
     #[test]
