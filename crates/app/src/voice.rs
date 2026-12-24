@@ -5,6 +5,7 @@ use kite_brain::audio::{DEFAULT_SPEECH_RMS, MicRecorder, Recording};
 use kite_brain::config::{BrainConfig, Microphone, SttConfig};
 use kite_brain::utterance::Utterances;
 use kite_core::os::{Check, Status};
+use kite_overlay::state::Speech;
 use kite_overlay::{OverlayController, UiMsg};
 use std::error::Error;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -65,7 +66,7 @@ pub fn start(ui: OverlayController) -> Sender<Listen> {
                 }
                 Listen::Stop => match std::mem::replace(&mut state, State::Idle) {
                     State::Asked(recorder, stt) => transcribe(*recorder, &stt)
-                        .map(|words| ui.dispatch(UiMsg::Transcript(words))),
+                        .map(|speech| ui.dispatch(UiMsg::Transcript(speech))),
                     // It never started, and that was reported.
                     other => {
                         state = other;
@@ -109,8 +110,8 @@ impl HandsFree {
         for speech in self.utterances.push(&sound) {
             ui.dispatch(UiMsg::Spoke);
             let recording = Recording::new(&speech)?;
-            let words = stt_provider(&self.stt).transcribe(recording.path());
-            ui.dispatch(UiMsg::Heard(words.map_err(|e| e.to_string())));
+            let speech = timed(&recording, &self.stt);
+            ui.dispatch(UiMsg::Heard(speech.map_err(|e| e.to_string())));
             // However long that took, the microphone was not asked.
             self.last_sound = Instant::now();
         }
@@ -127,14 +128,21 @@ fn record(stt: &SttConfig, microphone: Option<&Microphone>) -> Result<MicRecorde
     Ok(recorder)
 }
 
-fn transcribe(mut recorder: MicRecorder, stt: &SttConfig) -> Result<String, Box<dyn Error>> {
+fn transcribe(mut recorder: MicRecorder, stt: &SttConfig) -> Result<Speech, Box<dyn Error>> {
     let recording = recorder.stop()?;
     if recording.rms < DEFAULT_SPEECH_RMS {
         let name = recorder.name();
         return Err(format!("Heard nothing from {name}. Check whether it is muted").into());
     }
     drop(recorder);
-    Ok(stt_provider(stt).transcribe(recording.path())?)
+    timed(&recording, stt)
+}
+
+fn timed(recording: &Recording, stt: &SttConfig) -> Result<Speech, Box<dyn Error>> {
+    let started = Instant::now();
+    let words = stt_provider(stt).transcribe(recording.path())?;
+    let ms = started.elapsed().as_millis() as u64;
+    Ok(Speech { words, ms })
 }
 
 /// The microphone speech would use, without recording from it.

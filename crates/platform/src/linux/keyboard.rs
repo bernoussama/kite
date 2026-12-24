@@ -17,7 +17,7 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::process::Command;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wayland_client::delegate_noop;
 use wayland_client::protocol::wl_keyboard::{KeyState, KeymapFormat};
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -111,7 +111,6 @@ fn mask(m: Modifier) -> u32 {
 struct Keyboard {
     session: wayland::Session,
     device: ZwpVirtualKeyboardV1,
-    start: Instant,
 }
 
 impl Keyboard {
@@ -133,18 +132,15 @@ impl Keyboard {
             KEYMAP.len() as u32 + 1,
         );
         session.sync()?;
-        Ok(Self {
-            session,
-            device,
-            start: Instant::now(),
-        })
+        Ok(Self { session, device })
     }
 
     fn tap(&mut self, code: u32, mods: u32) -> Result<()> {
-        let time = || self.start.elapsed().as_millis() as u32;
         self.device.modifiers(mods, 0, 0, 0);
-        self.device.key(time(), code, KeyState::Pressed.into());
-        self.device.key(time(), code, KeyState::Released.into());
+        self.device
+            .key(wayland::timestamp(), code, KeyState::Pressed.into());
+        self.device
+            .key(wayland::timestamp(), code, KeyState::Released.into());
         self.device.modifiers(0, 0, 0, 0);
         self.session.sync()?;
         sleep(KEY_GAP);

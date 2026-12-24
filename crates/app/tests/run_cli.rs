@@ -40,7 +40,16 @@ fn kite_run_fake_works_in_all_four_modes_and_writes_timing() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("done in 1 turn"), "{stdout}");
+        // Modes that act look once more at what they did.
+        let turns = if ["background", "drive"].contains(&mode) {
+            2
+        } else {
+            1
+        };
+        assert!(
+            stdout.contains(&format!("done in {turns} turn")),
+            "{stdout}"
+        );
         let history =
             std::fs::read_to_string(dir.path().join("memory").join("history.jsonl")).unwrap();
         assert!(history.contains("\"outcome\":\"done\""), "{history}");

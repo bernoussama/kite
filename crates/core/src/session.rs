@@ -89,6 +89,24 @@ impl Session {
         ))
     }
 
+    /// Observe for the model to decide on, noting what moves on its own, such as a video.
+    pub fn look(&mut self) -> Result<ScreenSnapshot> {
+        let mut seen = self.observe()?;
+        self.note_movement(&mut seen)?;
+        Ok(seen)
+    }
+
+    fn note_movement(&mut self, snapshot: &mut ScreenSnapshot) -> Result<()> {
+        let later = self.platform.capture.capture(&snapshot.display)?;
+        snapshot.note_movement(later);
+        Ok(())
+    }
+
+    /// Do nothing for a while, unless stopped.
+    pub fn pause(&mut self, time: Duration) -> Result<(), Refusal> {
+        self.sleep_until(Instant::now() + time)
+    }
+
     /// Judge `action`, chosen from `seen`, against the screen as it is now, then run it.
     pub fn step(&mut self, action: &AgentAction, seen: &ScreenSnapshot) -> Result<Outcome> {
         self.judge(seen, |gate, ctx| gate.evaluate(action, ctx))
@@ -107,7 +125,11 @@ impl Session {
         seen: &ScreenSnapshot,
         decide: impl FnOnce(&mut SafetyGate, &GateContext) -> Verdict,
     ) -> Result<Outcome> {
-        let now = self.observe()?;
+        let mut now = self.observe()?;
+        // Only then can it matter whether something still moves.
+        if seen.moves() {
+            self.note_movement(&mut now)?;
+        }
         let bound = self.gate.bound_app();
         let ctx = GateContext {
             seen,

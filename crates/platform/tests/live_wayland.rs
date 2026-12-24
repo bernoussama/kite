@@ -141,6 +141,15 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     };
     assert_eq!(act(&mut drive, |_| click(at(dx, dy))), Outcome::Executed);
     logged("press 400 500");
+    // Longer than a double click may take. GTK would report one as a press without a release.
+    std::thread::sleep(Duration::from_millis(600));
+    let count = |line: &str| events().lines().filter(|l| *l == line).count();
+    let first = count("release 400 500");
+    assert_eq!(act(&mut drive, |_| click(at(dx, dy))), Outcome::Executed);
+    eventually("the second click", || {
+        (count("release 400 500") == 2 * first).then_some(())
+    });
+    assert_eq!(count("press 400 500"), 2 * first, "not a double click");
     let drag = |_: &ScreenSnapshot| AgentAction::Drag {
         from: at(300.0, 450.0),
         to: at(500.0, 550.0),

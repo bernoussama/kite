@@ -3,7 +3,9 @@
 use kite_brain::config::BrainConfig;
 use kite_brain::memory::{CommandTiming, history_path};
 use kite_brain::provider::ScriptedFakeProvider;
-use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent, RunOutcome, RunSummary};
+use kite_brain::runner::{
+    AgentRequest, AgentRunner, Conversation, RunEvent, RunOutcome, RunSummary,
+};
 use kite_brain::trace;
 use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
 use kite_core::fakes::{
@@ -94,6 +96,7 @@ fn request(text: &str, mode: RunMode) -> AgentRequest {
         strokes: vec![],
         mode,
         bound_app: None,
+        stt_ms: 0,
     }
 }
 
@@ -212,14 +215,14 @@ fn guide_draws_and_refuses_a_sneaked_click() {
 #[test]
 fn background_acts_through_ax_only_and_refuses_pointer_input() {
     let mut rig = Rig::new(SafetyGate::background(APP));
-    let provider = ScriptedFakeProvider::new(vec![vec![
+    let steps = vec![
         AgentAction::AxSetValue {
             id: EMAIL.into(),
             value: "new@example.com".into(),
         },
         click(SAVE),
-        done("updated email"),
-    ]]);
+    ];
+    let provider = ScriptedFakeProvider::new(vec![steps, vec![done("updated email")]]);
     let mut req = request("update the email", RunMode::Background);
     req.bound_app = Some(APP);
     let config = rig.config();
@@ -538,11 +541,14 @@ fn timing_file_accumulates_runs_with_stt_ms() {
     let provider = ScriptedFakeProvider::new(vec![vec![done("one")], vec![done("two")]]);
     let events = Rc::new(RefCell::new(Vec::new()));
     let sink = events.clone();
-    let mut runner = AgentRunner::new(Box::new(provider.clone()), rig.config()).with_stt_ms(37);
+    let mut runner = AgentRunner::new(Box::new(provider.clone()), rig.config());
     let summary = runner
         .run(
             &mut rig.session,
-            request("first", RunMode::DryRun),
+            AgentRequest {
+                stt_ms: 37,
+                ..request("first", RunMode::DryRun)
+            },
             move |event| sink.borrow_mut().push(event),
         )
         .unwrap();
@@ -610,4 +616,59 @@ fn a_stop_while_the_model_answers_ends_the_run_there() {
         assert_eq!(provider.request_count(), 1, "nothing more is sent out");
         assert!(rig.input.0.borrow().is_empty());
     }
+}
+
+#[test]
+fn done_counts_only_after_a_look_at_what_the_steps_did() {
+    let mut rig = Rig::new(SafetyGate::drive());
+    let provider = ScriptedFakeProvider::new(vec![
+        vec![click(SAVE), done("saved")],
+        vec![click(EMAIL), done("really saved")],
+        vec![done("checked")],
+    ]);
+    let config = rig.config();
+    let asked = request("save it", RunMode::Drive);
+    let (summary, events) = run(&mut rig, config, &provider, asked);
+    assert_eq!(summary.outcome, RunOutcome::Done("checked".into()));
+    assert_eq!(rig.input.0.borrow().len(), 2);
+    let ends = events.iter().filter(|e| matches!(e, RunEvent::Done(_)));
+    assert_eq!(ends.count(), 1);
+    let requests = provider.requests();
+    let told = &requests[1].history.last().unwrap().text;
+    assert!(told.contains("\"saved\""), "{told}");
+
+    // The last turn allowed cannot be followed by a look, so its word is taken.
+    let provider = ScriptedFakeProvider::new(vec![vec![click(SAVE), done("saved")]]);
+    let config = BrainConfig {
+        max_turns: 1,
+        ..rig.config()
+    };
+    let asked = request("save it", RunMode::Drive);
+    let (summary, _) = run(&mut rig, config, &provider, asked);
+    assert_eq!(summary.outcome, RunOutcome::Done("saved".into()));
+}
+
+#[test]
+fn a_run_knows_what_was_asked_and_done_before_it() {
+    let mut rig = Rig::new(SafetyGate::drive());
+    let conversation = Conversation::default();
+    let mut asked = Vec::new();
+    for n in 1..=8 {
+        let provider = ScriptedFakeProvider::new(vec![vec![click(SAVE)], vec![done("saved")]]);
+        AgentRunner::new(Box::new(provider.clone()), rig.config())
+            .in_conversation(conversation.clone())
+            .run(
+                &mut rig.session,
+                request(&format!("request {n}"), RunMode::Drive),
+                |_| {},
+            )
+            .unwrap();
+        asked.push(provider.requests()[0].history[0].text.clone());
+    }
+    assert_eq!(asked[0], "request 1", "nothing came before it");
+    assert!(asked[1].ends_with("request 2"));
+    for part in ["request 1", "click(ax:", "\"saved\""] {
+        assert!(asked[1].contains(part), "{part} in {}", asked[1]);
+    }
+    assert!(asked[7].contains("request 2") && !asked[7].contains("request 1\""));
 }

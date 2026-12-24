@@ -5,7 +5,7 @@ use crate::canvas::{self, CanvasView};
 use crate::draft::{Field, ProviderKind};
 use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
-use crate::state::{HudForm, StrokeDraft, UiMsg, UiState};
+use crate::state::{HudForm, Speech, StrokeDraft, UiMsg, UiState};
 use crate::theme;
 use kite_brain::config::{BrainConfig, CliTool, Microphone, Thinking};
 use kite_brain::runner::RunEvent;
@@ -153,7 +153,7 @@ fn bar(ui: &mut UiState) {
     ] {
         ui.apply_run_event(&event);
     }
-    ui.end_run();
+    let _ = ui.end_run();
     ui.update(UiMsg::TogglePen);
     draw(ui, vec![[100.0, 100.0], [300.0, 100.0]]);
     ui.update(UiMsg::SetPrompt("Now turn on two-factor sign-in".into()));
@@ -165,7 +165,10 @@ fn heard(ui: &mut UiState) {
     draft.hands_free = true;
     ui.update(UiMsg::SaveSettings(Box::new(draft)));
     let words = "Open the settings and show me where to turn on two-factor sign-in";
-    ui.update(UiMsg::Heard(Ok(words.into())));
+    ui.update(UiMsg::Heard(Ok(Speech {
+        words: words.into(),
+        ms: 0,
+    })));
     ui.apply_run_event(&RunEvent::Thinking);
 }
 

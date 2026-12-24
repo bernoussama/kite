@@ -45,6 +45,7 @@ impl Trace {
             "kite": env!("CARGO_PKG_VERSION"),
             "unix_ms": now as u64,
             "text": request.text,
+            "stt_ms": request.stt_ms,
             "strokes": request.strokes.len(),
             "mode": request.mode,
             "model": model(config),
@@ -140,6 +141,9 @@ struct ModelRuns {
     done: usize,
     turns: usize,
     model_ms: u64,
+    /// Until the first step ran, over the runs that had one.
+    first_ms: u64,
+    acted: usize,
 }
 
 /// How each model does and what most often goes wrong, over every trace in `dir`.
@@ -175,6 +179,10 @@ pub fn report(dir: &Path) -> io::Result<String> {
                     tally.turns += 1;
                     asked = Some(ms);
                 }
+                "did" if tally.acted == 0 && !get("action").starts_with("done(") => {
+                    tally.first_ms = ms;
+                    tally.acted = 1;
+                }
                 "refused" | "error" => {
                     // The same problem with another number or control is the same problem.
                     let why = get("why").replace(|c: char| c.is_ascii_digit(), "#");
@@ -190,6 +198,8 @@ pub fn report(dir: &Path) -> io::Result<String> {
         model.done += usize::from(outcome == "done");
         model.turns += tally.turns;
         model.model_ms += tally.model_ms;
+        model.first_ms += tally.first_ms;
+        model.acted += tally.acted;
         if outcome != "done" {
             unfinished.push(format!("{}  {outcome}: {text:?}", run.display()));
         }
@@ -199,14 +209,15 @@ pub fn report(dir: &Path) -> io::Result<String> {
         return Ok(format!("No traces in {} yet\n", dir.display()));
     }
     let mut out = format!("Traces in {}\n\n", dir.display());
-    let _ = writeln!(out, "  runs  done  turns/run  s/turn  model");
+    let _ = writeln!(out, "  runs  done  turns/run  s/turn  s to 1st step  model");
     for (name, m) in &models {
         let turns = m.turns as f64 / m.runs as f64;
         let secs = m.model_ms as f64 / 1000.0 / m.turns.max(1) as f64;
+        let first = m.first_ms as f64 / 1000.0 / m.acted.max(1) as f64;
         let done = 100 * m.done / m.runs;
         let _ = writeln!(
             out,
-            "{:6} {done:4}% {turns:10.1} {secs:7.1}  {name}",
+            "{:6} {done:4}% {turns:10.1} {secs:7.1} {first:14.1}  {name}",
             m.runs
         );
     }

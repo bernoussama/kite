@@ -142,12 +142,9 @@ impl TileGrid {
         })
     }
 
-    fn tile_at(&self, x: u32, y: u32) -> Option<&Tile> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        self.tiles
-            .get((y / TILE * self.width.div_ceil(TILE) + x / TILE) as usize)
+    fn index_at(&self, x: u32, y: u32) -> Option<usize> {
+        (x < self.width && y < self.height)
+            .then(|| (y / TILE * self.width.div_ceil(TILE) + x / TILE) as usize)
     }
 }
 
@@ -296,6 +293,15 @@ fn is_secret(n: &AxNode) -> bool {
     holds_text && LABELS.iter().any(|l| name.contains(l))
 }
 
+fn black_out_secrets(frame: &mut Frame, tree: &AxTree, display: &DisplayRect) {
+    for node in tree.nodes().iter().filter(|n| n.sensitive) {
+        if let Some(bounds) = node.bounds {
+            let area = frame.pixels(&bounds, &display.rect);
+            frame.fill(area, [0; 3]);
+        }
+    }
+}
+
 fn redact(n: &mut AxNode) {
     n.sensitive = true;
     n.name = REDACTED.into();
@@ -313,6 +319,8 @@ pub struct ScreenSnapshot {
     frame: Frame,
     tiles: TileGrid,
     dirty: Option<PixelRect>,
+    /// Which tiles changed again right after `frame`, with nobody acting. Empty if unknown.
+    moving: Vec<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -344,12 +352,7 @@ impl ScreenSnapshot {
         mut frame: Frame,
         tiles: &mut TileGrid,
     ) -> Self {
-        for node in tree.nodes().iter().filter(|n| n.sensitive) {
-            if let Some(bounds) = node.bounds {
-                let area = frame.pixels(&bounds, &display.rect);
-                frame.fill(area, [0; 3]);
-            }
-        }
+        black_out_secrets(&mut frame, &tree, &display);
         let dirty = tiles.update(&frame);
         Self {
             displays,
@@ -359,7 +362,21 @@ impl ScreenSnapshot {
             frame,
             tiles: tiles.clone(),
             dirty,
+            moving: Vec::new(),
         }
+    }
+
+    /// Compare with a frame captured right after this one.
+    pub fn note_movement(&mut self, mut later: Frame) {
+        black_out_secrets(&mut later, &self.tree, &self.display);
+        let mut tiles = self.tiles.clone();
+        let before = tiles.revision;
+        tiles.update(&later);
+        self.moving = tiles.tiles.iter().map(|t| t.revision > before).collect();
+    }
+
+    pub fn moves(&self) -> bool {
+        self.moving.contains(&true)
     }
 
     pub fn frame(&self) -> &Frame {
@@ -384,21 +401,28 @@ impl ScreenSnapshot {
         }
     }
 
-    /// Are the pixels under `p` the ones this snapshot saw?
+    /// Are the pixels under `p` the ones this snapshot saw? Where they were moving on their own
+    /// and still are, as in a video, they need not be, as long as the same element is there.
+    /// Without an element nothing says that it is still the same thing.
     pub fn check_point(&self, now: &Self, p: GlobalPt) -> Result<(), Stale> {
         if self.display.name != now.display.name || self.display.rect != now.display.rect {
             return Err(Stale::Display);
         }
-        let tile = |s: &Self| {
+        let look = |s: &Self| {
             if !s.display.rect.contains(p) {
                 return None;
             }
             let at = GlobalRect::new(p.x, p.y, 0.0, 0.0);
             let px = s.frame.pixels(&at, &s.display.rect);
-            s.tiles.tile_at(px.x, px.y).copied()
+            let i = s.tiles.index_at(px.x, px.y)?;
+            Some((*s.tiles.tiles.get(i)?, s.moving.get(i) == Some(&true)))
         };
-        match (tile(self), tile(now)) {
-            (Some(a), Some(b)) if a == b => Ok(()),
+        match (look(self), look(now)) {
+            (Some((a, _)), Some((b, _))) if a == b => Ok(()),
+            (Some((_, true)), Some((_, true))) => match (self.tree.at(p), now.tree.at(p)) {
+                (Some(a), Some(b)) if a.id == b.id => self.check_node(now, &a.id),
+                _ => Err(Stale::Tile),
+            },
             (Some(_), Some(_)) => Err(Stale::Tile),
             _ => Err(Stale::OffDisplay),
         }
@@ -467,8 +491,8 @@ mod tests {
                 h: 32
             })
         );
-        assert_eq!(grid.tile_at(98, 40).unwrap().revision, 2);
-        assert_eq!(grid.tile_at(0, 0).unwrap().revision, 1);
+        assert_eq!(grid.tiles[grid.index_at(98, 40).unwrap()].revision, 2);
+        assert_eq!(grid.tiles[grid.index_at(0, 0).unwrap()].revision, 1);
     }
 
     fn node(id: &str, parent: Option<&str>, role: &str, name: &str, value: Option<&str>) -> AxNode {

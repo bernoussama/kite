@@ -15,7 +15,7 @@ serde_json.workspace = true
 async-io = "2"
 bitflags = "2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "time"] }
 signal-hook = "0.4"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

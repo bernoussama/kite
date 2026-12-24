@@ -7,6 +7,8 @@ use kite_core::os::{Accessibility, AxOp, PlatformError, Result};
 use kite_core::safety::Permit;
 use kite_core::screen_graph::{AxNode, AxTree, ProcessRef, WindowIdentity};
 use serde::de::DeserializeOwned;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::collections::HashMap;
 use std::pin::pin;
 use std::time::{Duration, Instant};
@@ -53,6 +55,58 @@ pub(super) fn process(pid: u32) -> Option<ProcessRef> {
 fn start_time(stat: &str) -> Option<u64> {
     let (_, rest) = stat.rsplit_once(") ")?;
     rest.split(' ').nth(19)?.parse().ok()
+}
+
+/// Asks apps to describe their controls. Apps look at this when they start.
+const STATUS: &str = "org.a11y.Status";
+
+/// Puts the desktop's accessibility setting back when dropped, or when the process is asked
+/// to end.
+pub struct SharedControls(Option<signal_hook::iterator::Handle>);
+
+impl SharedControls {
+    /// Turn the setting on. `None` if it already was, and then it is not Kite's to turn off.
+    pub fn turn_on() -> Result<Option<Self>> {
+        if set_shared(true)? {
+            return Ok(None);
+        }
+        let signals = Signals::new([SIGINT, SIGTERM, SIGHUP]);
+        let handle = signals.ok().map(|mut signals| {
+            let handle = signals.handle();
+            std::thread::spawn(move || {
+                if let Some(signal) = signals.forever().next() {
+                    let _ = set_shared(false);
+                    let _ = signal_hook::low_level::emulate_default_handler(signal);
+                }
+            });
+            handle
+        });
+        Ok(Some(Self(handle)))
+    }
+}
+
+impl Drop for SharedControls {
+    fn drop(&mut self) {
+        if let Some(signals) = &self.0 {
+            signals.close();
+        }
+        if let Err(e) = set_shared(false) {
+            eprintln!("kite: accessibility stays on: {e}");
+        }
+    }
+}
+
+/// Returns what the setting was before.
+fn set_shared(on: bool) -> Result<bool> {
+    zbus::block_on(bounded(WRITE, Instant::now() + WRITE, async {
+        let session = Connection::session().await?;
+        let bus = zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", STATUS).await?;
+        let was: bool = bus.get_property("IsEnabled").await?;
+        if was != on {
+            bus.set_property("IsEnabled", on).await?;
+        }
+        Ok(was)
+    }))
 }
 
 /// The accessibility bus address, if the bus answers.

@@ -5,9 +5,10 @@ use kite_core::action::MouseButton;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
 use kite_core::os::{InputInjector, InputOp, PlatformError, Result, StopMonitor};
 use kite_core::safety::Permit;
+use rustix::time::{ClockId, clock_gettime};
 use std::collections::BTreeMap;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
@@ -131,13 +132,19 @@ pub fn probe() -> Result<(BTreeMap<String, u32>, Vec<DisplayRect>)> {
     Ok((versions, session.state.displays()))
 }
 
+/// Milliseconds on the clock that real devices use. One that restarts with each connection makes
+/// two clicks far apart look like a double click.
+pub(super) fn timestamp() -> u32 {
+    let now = clock_gettime(ClockId::Monotonic);
+    (now.tv_sec * 1000 + now.tv_nsec / 1_000_000) as u32
+}
+
 /// A virtual pointer bound to the output under the first target, so coordinates are
 /// relative to that monitor and its global origin may be negative.
 struct Pointer {
     session: Session,
     device: pointer::ZwlrVirtualPointerV1,
     rect: GlobalRect,
-    start: Instant,
 }
 
 impl Pointer {
@@ -159,12 +166,7 @@ impl Pointer {
             device,
             rect,
             session,
-            start: Instant::now(),
         })
-    }
-
-    fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
     }
 
     /// Finish the event group, wait for the compositor to take it, and let it settle.
@@ -184,7 +186,7 @@ impl Pointer {
         let r = self.rect;
         let (x, y) = (axis(p.x, r.x, r.w), axis(p.y, r.y, r.h));
         self.device
-            .motion_absolute(self.time(), x, y, r.w as u32, r.h as u32);
+            .motion_absolute(timestamp(), x, y, r.w as u32, r.h as u32);
         self.flush()
     }
 
@@ -195,7 +197,7 @@ impl Pointer {
             MouseButton::Right => 0x111,
             MouseButton::Middle => 0x112,
         };
-        self.device.button(self.time(), code, state);
+        self.device.button(timestamp(), code, state);
         self.flush()
     }
 
@@ -219,7 +221,7 @@ impl Pointer {
         if notches == 0 {
             return Ok(());
         }
-        let (time, value) = (self.time(), f64::from(notches) * NOTCH);
+        let (time, value) = (timestamp(), f64::from(notches) * NOTCH);
         self.device.axis_source(AxisSource::Wheel);
         self.device.axis_discrete(time, axis, value, notches);
         self.flush()

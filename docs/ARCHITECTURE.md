@@ -49,11 +49,11 @@ flowchart LR
 | Core types | `crates/core/src/{action,coords,os}.rs` | `AgentAction`/`Target`/`OverlayCmd`, normalised/global/display coordinates, OS traits (`ScreenCapture`, `Accessibility`, `InputInjector`, `StopMonitor`, `SttProvider`) and `Platform` |
 | ScreenGraph | `crates/core/src/screen_graph.rs` | Snapshot tying window identity, display, redacted `AxTree` and 32×32 tile hashes into one coherent view |
 | SafetyGate | `crates/core/src/safety.rs` | Single decision point: mode rules, stop state, process/freshness checks, destructive 5s countdown tickets, `Permit<T>` issuance, target resolution |
-| Session | `crates/core/src/session.rs` | Only path from `AgentAction` to a backend: `observe`, `step`, `confirm`; owns the gate and per-display tile grids |
+| Session | `crates/core/src/session.rs` | Only path from `AgentAction` to a backend: `observe`, `look`, `step`, `confirm`; owns the gate and per-display tile grids |
 | Annotations | `crates/core/src/annotation.rs` | `.hexannotation` v1 reader/writer preserving unknown fields; normalised `Stroke` points in `0..=10_000` |
 | Fakes | `crates/core/src/fakes.rs` | Deterministic fake desktop/backend for offline tests and `--fake` |
 | Brain config | `crates/brain/src/config.rs` | `BrainConfig` from `~/.config/kite/config.{toml,json}` plus `KITE_*` env overrides; `save_changes` writes only changed keys |
-| AgentRunner | `crates/brain/src/runner.rs` | Observe → compose → provider stream → `Session::step`/`confirm` loop; refusal/staleness feedback, stall cap, `RunEvent`s, timings |
+| AgentRunner | `crates/brain/src/runner.rs` | Observe → compose → provider stream → `Session::step`/`confirm` loop; refusal/staleness feedback, stall cap, `RunEvent`s, timings; `Conversation` remembers earlier runs |
 | Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex`/`opencode` CLIs and their model lists, scripted fake. `TurnRequest::thinking` becomes each one's own effort setting |
 | Protocol | `crates/brain/src/protocol.rs` | `emit_actions` tool schema; incremental SSE/tool-call parsing and non-streaming fallback |
 | Memory | `crates/brain/src/memory.rs` | Bounded Markdown memory into the system prompt; append-only `history.jsonl` timings |
@@ -64,7 +64,7 @@ flowchart LR
 | Linux backend | `crates/platform/src/linux/mod.rs` | Probes Wayland globals, Hyprland, AT-SPI and portals; chooses Hyprland / Wlroots / Portal / None; assembles `Platform` and `doctor` checks |
 | Hyprland + capture | `crates/platform/src/linux/hyprland.rs`, `wayland.rs` | Displays/windows via `hyprctl`, pixels via `grim`; probe globals, Wayland sessions |
 | Input injection | `crates/platform/src/linux/wayland.rs`, `keyboard.rs` | `zwlr_virtual_pointer_v1`; `zwp_virtual_keyboard_v1` with fixed US keymap, `wtype` fallback |
-| Accessibility | `crates/platform/src/linux/atspi.rs` | AT-SPI tree walk, password/secret flagging, action/value writes |
+| Accessibility | `crates/platform/src/linux/atspi.rs` | AT-SPI tree walk, password/secret flagging, action/value writes; `SharedControls` turns the desktop's accessibility on while the overlay runs |
 | Stop channels | `crates/platform/src/linux/stop.rs`, `private.rs`, `portal.rs` | Stop file (private dir, symlink-safe), `SIGUSR1`, `/dev/input` takeover; portal probe and restore-token storage |
 | Stubs | `crates/platform/src/macos/mod.rs`, `crates/platform/src/windows/mod.rs` | Compilable trait stubs returning `Unsupported` |
 | Overlay state | `crates/overlay/src/{state,draft}.rs` | Rune-free `UiState` reducer for `UiMsg`/`UserIntent` and `RunEvent`, stroke drafts ↔ `Stroke`, editable `SettingsDraft` |
@@ -79,7 +79,8 @@ flowchart LR
    the chosen mode (Background binds a process via `--pid` or the focused window).
 2. **Resolve request**: CLI text, `.hexannotation` strokes/transcript and `--audio`
    transcription merge into one `AgentRequest`; STT time is recorded.
-3. **Observe**: `Session::observe()` captures displays/windows/tree/frame, retries until the
+3. **Observe**: `Session::look()` observes, then captures once more to learn which tiles move
+   on their own. `Session::observe()` captures displays/windows/tree/frame, retries until the
    window identity and bounds are stable, redacts secrets in `AxTree::new`, and blacks out
    sensitive bounds before tile hashing. The compositor encodes clean and, when ink exists,
    annotated JPEGs plus stroke metadata.
@@ -93,7 +94,8 @@ flowchart LR
 6. **Show**: the runner hands each snapshot and `RunEvent` to `OverlayController`; `UiState`
    updates every surface through a shared `Hub`. `UserIntent`s come back on a queue that never
    blocks, so Stop and Cancel always get through.
-7. **Finish**: `done` ends with `RunOutcome::Done`; consecutive stalled turns stop after
+7. **Finish**: `done` ends with `RunOutcome::Done`, but in the same reply as steps that act it
+   only counts after a fresh look, unless no turn is left; consecutive stalled turns stop after
    `MAX_CONSECUTIVE_STALLS` (`RepeatedRefusals`); `max_turns` yields `MaxTurns`. Timings append
    to `history.jsonl`.
 
@@ -103,12 +105,14 @@ flowchart LR
 - **Session is the only action path.** The brain and overlay never call backends directly; every `AgentAction` goes through `Session::step`/`confirm`, including fake providers.
 - **Secret handling is structural, within the focused window's AT-SPI view.** `AxTree::new` is the only constructor; it redacts password roles/attributes and descendants, password text is never requested from AT-SPI, and reported sensitive bounds are blacked out in the frame *before* tile hashing and JPEG composition. **Limit:** `Session::observe` queries AT-SPI for the **focused window only**, while capturing the **entire display**; secrets in other windows on that display, in apps without AT-SPI, or as ordinary text (terminals, `.env` files, editors) remain in the JPEG sent to the configured provider. The overlay's `describe()` logs character counts, never typed text.
 - **Default provider & full-display capture.** Unconfigured `BrainConfig::default()` uses `openai_compat` on local loopback `http://127.0.0.1:11434/v1` (`qwen2.5:7b`, empty `api_key_env`) and local `hex_cli` STT; screen content only leaves the machine once a remote or CLI provider is configured. Capturing the full display, without blacking out what lies outside the focused window, is the owner's decision (see DECISIONS.md).
-- **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash under a target point must match between `seen` and `now`. After a stale refusal the runner aborts the rest of the batch and feeds staleness back before re-observing.
+- **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash under a target point must match between `seen` and `now`. The hash may differ only if that same tile was moving at both looks (a video) and the same element is still there; without an element it is refused. After a stale refusal the runner aborts the rest of the batch and feeds staleness back before re-observing.
 - **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`); `confirm()` re-runs every check. Headless runs deny confirmation unless `--allow-confirm`. The typed-text buffer joins text across actions (`su` + `do` is judged as `sudo`).
 - **Stop channels.** Stop file fires on any change since arming; symlinks refused. Physical input from `/dev/input` stops Drive, so `ydotool` must never be used. Virtual Wayland input does not appear in `/dev/input`.
 - **Microphone.** `BrainConfig::microphone` is a stable `host:device` id plus the name to show; `None` resolves the server's default source at each recording. A missing choice fails by name instead of falling back. Never test a device with cpal's `supports_input()`: it is false for ALSA's working default. Streams ask PulseAudio for 20 ms chunks, because its defaults start 2s late and drop up to 0.7s at the end. Listing asks the sound server, and a CLI for its models, so the GUI does each on its own thread (`UserIntent::FindChoices` → `UiMsg::Microphones`, `UiMsg::Models`).
-- **Hands-free.** With `hands_free` the voice thread keeps the microphone open and drains it every 50 ms; only what `Utterances` calls speech reaches the STT provider. `UiState::overhear` runs the words without touching the typed prompt. During a run they are only shown, except "stop"/"cancel".
+- **Hands-free.** With `hands_free` the voice thread keeps the microphone open and drains it every 50 ms; only what `Utterances` calls speech reaches the STT provider. `UiState::overhear` runs the words without touching the typed prompt. During a run the last words wait in `HudState::next` and `end_run` starts them, unless the run was stopped or hands-free turned off; "stop"/"cancel" stops it.
 - **Traces stay local and hold no typed text.** `type_text` is recorded as a character count, as in the log. The pictures and controls are what the model got. A trace that cannot be written never fails a run. Nothing prunes them.
+- **Conversation.** The application keeps one `Conversation` for all runs: the last 6 requests of the last 15 minutes, with their steps and outcome, in memory only. `kite run` starts empty.
+- **Accessibility on and off.** `SharedControls` sets `org.a11y.Status.IsEnabled` and puts it back on quit, SIGINT, SIGTERM and SIGHUP, only if Kite turned it on. After SIGKILL it stays on. Browsers read it only when they start.
 - **Keyboard.** Fixed US XKB keymap via `zwp_virtual_keyboard_v1`; `wtype` only for characters or keys that keymap lacks, fed over stdin.
 - **Tile history.** `Session` keeps one `TileGrid` per display across snapshots so revision numbers and dirty rects stay meaningful.
 - **Provider abstraction.** One `LlmProvider` trait with a streaming iterator of `Result<AgentAction, ProviderError>`; CLI providers get the prompt on stdin and the screenshots as attachments, run in an empty folder with their own tools off (see DECISIONS.md), and the parser supports non-streaming JSON responses as fallback.

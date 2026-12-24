@@ -6,7 +6,7 @@ use crate::{GuiArgs, gate, platform, provider};
 use kite_brain::audio::microphones;
 use kite_brain::config::{BrainConfig, HotkeyConfig};
 use kite_brain::provider::{LlmProvider, cli_models};
-use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent};
+use kite_brain::runner::{AgentRequest, AgentRunner, Conversation, RunEvent};
 use kite_core::action::RunMode;
 use kite_core::annotation::AnnotationBundle;
 use kite_core::coords::DisplayRect;
@@ -39,6 +39,8 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
         return Err("no display to draw on; `kite doctor` says what is missing".into());
     }
     let (app, ui, intents) = OverlayApp::new(&config, displays.clone());
+    #[cfg(target_os = "linux")]
+    let _shared = share_controls(&ui, args.fake);
     if let Some(package) = args.bundle {
         import(&ui, &displays, &package);
     }
@@ -50,9 +52,32 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
         displays,
         fake: args.fake,
         stop: StopSwitch::default(),
+        conversation: Conversation::default(),
     };
     thread::spawn(move || kite.serve(intents));
     Ok(app.run()?)
+}
+
+/// Until the result is dropped, let apps describe their controls, which most do only on request.
+#[cfg(target_os = "linux")]
+fn share_controls(
+    ui: &OverlayController,
+    fake: bool,
+) -> Option<kite_platform::linux::SharedControls> {
+    if fake {
+        return None;
+    }
+    match kite_platform::linux::SharedControls::turn_on() {
+        Ok(Some(shared)) => {
+            ui.note("Restart your browser once so Kite can see its controls");
+            Some(shared)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            ui.fail(format!("Apps will not describe their controls: {e}"));
+            None
+        }
+    }
 }
 
 struct Kite {
@@ -64,6 +89,7 @@ struct Kite {
     fake: bool,
     /// The latest run's.
     stop: StopSwitch,
+    conversation: Conversation,
 }
 
 impl Kite {
@@ -76,6 +102,7 @@ impl Kite {
             stop: self.stop.clone(),
             display,
             fake: self.fake,
+            conversation: self.conversation.clone(),
         }
     }
 
@@ -252,6 +279,7 @@ struct Run {
     stop: StopSwitch,
     display: Option<String>,
     fake: bool,
+    conversation: Conversation,
 }
 
 /// Puts the overlay back to idle however the run ends, a panic included.
@@ -322,7 +350,9 @@ impl Run {
             self.ui.apply_run_event(&event);
         };
         // The runner reports its own errors as events.
-        let _ = AgentRunner::new(provider, config).run(&mut session, request, report);
+        let _ = AgentRunner::new(provider, config)
+            .in_conversation(self.conversation.clone())
+            .run(&mut session, request, report);
         Ok(())
     }
 
@@ -411,6 +441,7 @@ mod tests {
             displays: fakes::displays(),
             fake: true,
             stop: StopSwitch::default(),
+            conversation: Conversation::default(),
         };
         // Before the run exists: this must not reach it.
         kite.stop.stop();
@@ -433,22 +464,22 @@ mod tests {
     impl Rig {
         /// Click `id` in Drive, then return how many inputs were injected.
         fn click(self, id: &str) -> usize {
-            let turn = vec![
-                AgentAction::Click {
-                    target: Target::AxId(id.into()),
-                    button: Default::default(),
-                    count: 1,
-                },
-                AgentAction::Done {
-                    summary: "clicked".into(),
-                },
-            ];
-            let provider = Box::new(ScriptedFakeProvider::new(vec![turn]));
+            let click = AgentAction::Click {
+                target: Target::AxId(id.into()),
+                button: Default::default(),
+                count: 1,
+            };
+            let done = AgentAction::Done {
+                summary: "clicked".into(),
+            };
+            let turns = vec![vec![click], vec![done]];
+            let provider = Box::new(ScriptedFakeProvider::new(turns));
             let request = AgentRequest {
                 text: "go".into(),
                 strokes: Vec::new(),
                 mode: RunMode::Drive,
                 bound_app: None,
+                stt_ms: 0,
             };
             self.run.run_on(self.platform, provider, request).unwrap();
             drop((self.run, self.memory));
