@@ -74,11 +74,13 @@ pub fn view(s: &SettingsView, _: &mut Cx<SettingsView>) -> El {
         .py(14.0)
         .gap(8.0)
         .items_center()
+        // On the right with the others: a tiled window's left corner is under the command bar.
+        .child(el().grow(1.0))
         .child(
             theme::button("quit", "Quit Kite", Weight::Plain, true)
                 .on_press(|s: &mut SettingsView| s.hub.dispatch(UiMsg::Quit)),
         )
-        .child(el().grow(1.0))
+        .child(el().w(16.0))
         .child(
             theme::button("cancel", "Cancel", Weight::Plain, true)
                 .on_press(|s: &mut SettingsView| s.close()),

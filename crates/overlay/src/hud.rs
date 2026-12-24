@@ -129,7 +129,9 @@ fn bar(s: &HudView, ui: &UiState) -> El {
         panel = panel.child(steps(hud)).child(rule("steps-rule"));
     }
     if let Some(banner) = &hud.countdown {
-        panel = panel.child(countdown(banner)).child(rule("countdown-rule"));
+        panel = panel
+            .child(countdown(banner, ui.stop_keys.last()))
+            .child(rule("countdown-rule"));
     }
     if hud.pen_active || strokes > 0 || (marks > 0 && !hud.running) {
         panel = panel
@@ -330,7 +332,8 @@ fn ink_row(hud: &HudState, strokes: usize, marks: usize) -> El {
     tools
 }
 
-fn countdown(banner: &CountdownBanner) -> El {
+fn countdown(banner: &CountdownBanner, stop_key: Option<&String>) -> El {
+    let cancel = stop_key.map_or("Cancel".into(), |key| format!("Cancel ({key})"));
     let title = match (banner.secs_left, banner.approved) {
         (0, _) => "Running now".to_owned(),
         (n, true) => format!("Approved. Running in {n}"),
@@ -339,7 +342,7 @@ fn countdown(banner: &CountdownBanner) -> El {
     let buttons = row()
         .gap(8.0)
         .child(
-            theme::button("countdown-cancel", "Cancel (Esc)", Weight::Primary, true)
+            theme::button("countdown-cancel", cancel, Weight::Primary, true)
                 .on_press(|s: &mut HudView| s.send(UiMsg::CancelCountdown)),
         )
         .child(

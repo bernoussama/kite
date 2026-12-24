@@ -74,3 +74,39 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: All overlay state lives in `state.rs` (`UiState` with `update(UiMsg)` and `apply_run_event(RunEvent)`) with no Rune types, held behind a shared `Hub`; `OverlayController` drives it from any thread and forwards `UserIntent`s to the application. Only the user's pen enables canvas pointer capture (`click_through_for()`); no agent mode ever captures the pointer.
 - **Why**: Keeps state testable and Rune-free ahead of UI wiring, lets agent threads update surfaces safely, and guarantees agent-driven modes cannot steal input from the desktop while still letting the user draw when they choose.
 - **Rejected alternatives**: Rune-owned widget state or agent modes that capture the pointer; separate per-surface state copies.
+
+### 2026-12-24: Full-display capture stays, without focused-window blackout
+
+- **Choice**: The model gets the whole captured display. Only fields the focused window's accessibility tree reports as secret are blacked out. Decided by the owner.
+- **Why**: Annotate-to-Act often points at things outside the focused window. Secrets in other windows, in apps without AT-SPI or shown as ordinary text do reach the configured provider.
+- **Rejected alternatives**: Blacking out everything outside the focused window; an opt-in flag for full-display capture.
+
+### 2026-12-24: Cancel and Stop are a per-run stop channel that does not arm Drive
+
+- **Choice**: The overlay's Cancel, Stop and Esc set a latch created for each run and wrapped around the platform's `StopMonitor`. `armed()` still lists only the other channels.
+- **Why**: `Session::confirm` already polls that monitor until the action, so a cancel needs no second path, and an old cancel cannot reach the next run. A button in Kite's own window is not a kill switch if that window hangs, so it must not let Drive start.
+- **Rejected alternatives**: A cancel method on `Session`; one global latch reset between runs.
+
+### 2026-12-24: The countdown names only a key that is bound
+
+- **Choice**: Kite asks for plain Esc during a run and always binds `Super+Alt+Escape`. The Cancel button shows whichever the compositor granted, or no key.
+- **Why**: Hyprland 0.57.2 refuses plain Esc. A fixed "Cancel (Esc)" label was tested there, did nothing, and the destructive click ran.
+- **Rejected alternatives**: Exclusive keyboard focus for the HUD, which would take keys from the app Drive types into; editing the user's Hyprland config.
+
+### 2026-12-24: Clear the overlay for each screenshot and wait for the frame
+
+- **Choice**: Draw the overlay transparent, wait until every surface's empty frame is presented, capture, restore on drop. Fail the capture if that is not confirmed within a second.
+- **Why**: `exclude_from_capture` does nothing on Wayland, and a fixed delay would sometimes leak Kite into the picture. The cost is a visible blink per look.
+- **Rejected alternatives**: Unmapping the surfaces, which loses focus and layer order; sleeping; masking Kite's area, which hides what is under it.
+
+### 2026-12-24: Physical takeover depends on the mode
+
+- **Choice**: Any key or mouse movement stops Drive, armed one second after Run. Guide, Background and Dry-run need Esc twice.
+- **Why**: Only Drive shares the pointer with the user, who has just used the mouse to press Run.
+- **Rejected alternatives**: Any input stopping every mode, which would end a Background run as soon as the user works on.
+
+### 2026-12-24: Hotkeys through a vendored Hyprland protocol
+
+- **Choice**: Vendor `xx-hotkey-v1.xml` and generate its client code, with the `Interface` tables written by hand.
+- **Why**: The generated tables need `unsafe`, which the workspace forbids. The protocol gives press and release, which push-to-talk needs, without touching the user's config.
+- **Rejected alternatives**: The GlobalShortcuts portal, which leaves the chords to the user's config; `hyprctl keyword bind`.

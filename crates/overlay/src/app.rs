@@ -187,8 +187,11 @@ impl Surfaces {
             }
             canvas.update(|_, _| {});
         }
-        if flags.keys_released && !before.keys_released {
-            self.hud.release_keys();
+        match (before.keys_released, flags.keys_released) {
+            (false, true) => self.hud.release_keys(),
+            // Without this, clicking the text field would leave the keys with the app below.
+            (true, false) => self.hud.request_keys(),
+            _ => {}
         }
         self.hud.update(|_, _| {});
         match (before.settings_open, flags.settings_open) {
@@ -249,6 +252,16 @@ impl OverlayController {
                 .hud
                 .update(|_, tx| tx.focus_when_shown("prompt", false));
         }
+    }
+
+    /// Say whether the global key `name` stops the agent now, so the countdown can offer it.
+    pub fn stop_key(&self, name: &str, works: bool) {
+        self.hub.change(|ui| {
+            ui.stop_keys.retain(|key| key != name);
+            if works {
+                ui.stop_keys.push(name.into());
+            }
+        });
     }
 
     pub fn note(&self, text: impl Into<String>) {

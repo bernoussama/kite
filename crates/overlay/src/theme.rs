@@ -130,14 +130,15 @@ pub enum Weight {
     Plain,
 }
 
-pub fn button(key: &'static str, label: &'static str, weight: Weight, enabled: bool) -> El {
+pub fn button(key: &'static str, label: impl Into<String>, weight: Weight, enabled: bool) -> El {
     let (fill, color) = match (weight, enabled) {
         (Weight::Primary, true) => (ACCENT, ON_ACCENT),
         (_, true) => (FIELD, TEXT),
         (_, false) => (FIELD, MUTED),
     };
+    let label = label.into();
     control(key)
-        .label(label)
+        .label(label.clone())
         .disabled(!enabled)
         .h(36.0)
         .px(14.0)

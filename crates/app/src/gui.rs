@@ -186,11 +186,20 @@ fn hotkey(ui: &OverlayController, chords: &[(Key, String)], key: Key, event: Hot
         (Key::Talk, HotkeyEvent::Released) => ui.dispatch(UiMsg::HoldVoice(false)),
         (Key::Stop, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Stop),
         (Key::Escape, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Escape),
-        // Expected where the compositor keeps plain keys to itself. The chord still works.
-        (Key::Escape, HotkeyEvent::Refused(_)) => {}
+        (Key::Escape, HotkeyEvent::Bound) => ui.stop_key("Esc", true),
+        // Hyprland never gives plain Escape away. The chord still works.
+        (Key::Escape, HotkeyEvent::Refused(_)) => ui.stop_key("Esc", false),
+        (Key::Stop, HotkeyEvent::Bound) => {
+            for (_, chord) in chords.iter().filter(|(k, _)| *k == Key::Stop) {
+                ui.stop_key(chord, true);
+            }
+        }
         (key, HotkeyEvent::Refused(why)) => {
             let chord = chords.iter().find(|(k, _)| *k == key);
             let chord = chord.map_or("", |(_, chord)| chord);
+            if key == Key::Stop {
+                ui.stop_key(chord, false);
+            }
             let why = if why.is_empty() {
                 "it may be taken".into()
             } else {
@@ -218,6 +227,7 @@ impl Drop for Run {
     fn drop(&mut self) {
         if let Some(hotkeys) = self.hotkeys.as_ref() {
             hotkeys.unbind(Key::Escape);
+            self.ui.stop_key("Esc", false);
         }
         if thread::panicking() {
             self.ui.fail("Kite's agent crashed");
@@ -496,6 +506,23 @@ mod tests {
     fn a_cancel_without_a_run_does_not_reach_the_next_one() {
         // `rig` cancels before the run begins.
         assert_eq!(rig().click(SAVE), 1);
+    }
+
+    #[test]
+    fn the_countdown_offers_only_keys_the_compositor_granted() {
+        let (_app, ui, _intents) = OverlayApp::new(&BrainConfig::default(), fakes::displays());
+        let chords = [(Key::Stop, "Super+Alt+Escape".to_owned())];
+        let offered = |key, event| {
+            hotkey(&ui, &chords, key, event);
+            ui.read(|ui| ui.stop_keys.last().cloned())
+        };
+        let no = || HotkeyEvent::Refused(String::new());
+        assert_eq!(offered(Key::Escape, no()), None);
+        let chord = Some("Super+Alt+Escape".to_owned());
+        assert_eq!(offered(Key::Stop, HotkeyEvent::Bound), chord);
+        assert_eq!(offered(Key::Escape, HotkeyEvent::Bound), Some("Esc".into()));
+        assert_eq!(offered(Key::Escape, no()), chord);
+        assert_eq!(offered(Key::Stop, no()), None);
     }
 
     /// Fails every capture, after checking that Kite is off the screen for it.

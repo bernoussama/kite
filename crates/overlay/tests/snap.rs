@@ -22,7 +22,7 @@ fn check(scene: &str, dir: &Path) {
         ],
         "hud-orb" => &["Open Kite"],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
-        "countdown" => &["Running in 5", "Cancel (Esc)", "Run Now"],
+        "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
         "settings" => &["Base URL", "Transcription", "Screenshot width"],
         other => panic!("no expectations for {other}"),
     };

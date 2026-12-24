@@ -50,6 +50,7 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "countdown" => {
+            hub.change(|ui| ui.stop_keys.push("Super+Alt+Escape".into()));
             hub.change(countdown);
             hud_app(hub).args(flags.to_vec()).try_run()
         }

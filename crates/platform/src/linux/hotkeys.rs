@@ -2,7 +2,7 @@
 
 use super::wayland::failed;
 use crate::hotkeys::{Chord, HotkeyEvent};
-use kite_core::os::Result;
+use kite_core::os::{PlatformError, Result};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Mutex, PoisonError};
@@ -115,7 +115,9 @@ impl<K: Copy + Eq + Hash + Send + Sync + 'static> Hotkeys<K> {
     fn on(connection: Connection, on_event: Callback<K>) -> Result<Self> {
         let (globals, mut queue) = registry_queue_init::<State<K>>(&connection).map_err(failed)?;
         let handle = queue.handle();
-        let manager: XxHotkeyManagerV1 = globals.bind(&handle, 1..=1, ()).map_err(failed)?;
+        let manager: XxHotkeyManagerV1 = globals.bind(&handle, 1..=1, ()).map_err(|_| {
+            PlatformError::Unavailable("this compositor has no xx_hotkey_manager_v1".into())
+        })?;
         manager.set_app_id("kite".into());
         std::thread::spawn(move || {
             let mut state = State(on_event);

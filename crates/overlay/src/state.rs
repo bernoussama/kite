@@ -114,6 +114,9 @@ pub struct UiState {
     pub settings_open: bool,
     /// Everything is drawn fully transparent, so a screenshot does not contain Kite.
     pub capturing: bool,
+    /// Global keys that stop the agent right now, the easiest last. The countdown names one,
+    /// so a key that does not work must not be in here.
+    pub stop_keys: Vec<String>,
     /// Run as soon as the words being spoken arrive.
     submit_when_heard: bool,
     countdowns: u64,
@@ -192,6 +195,7 @@ impl UiState {
             settings,
             settings_open: false,
             capturing: false,
+            stop_keys: Vec::new(),
             submit_when_heard: false,
             countdowns: 0,
         }
