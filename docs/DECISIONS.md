@@ -149,3 +149,23 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: The owner wants to see what models struggle with, and a failure cannot be understood without the picture the model saw.
 - **Cost**: The pictures show whatever was on the screen, and nothing deletes old ones.
 - **Rejected alternatives**: Uploading them; keeping typed text; automatic deletion, until the size matters.
+
+### 2026-12-24: "Done" needs a look at the result
+
+- **Choice**: A `done` in the same reply as steps that act is not believed. Kite waits half a second, looks again and asks.
+- **Why**: In 6 of the owner's 7 runs that acted, the model said done together with its last step, and twice the video it "played" was still paused.
+- **Cost**: One more model turn per task, after the steps ran. A fast decision model is meant to take over this check.
+- **Rejected alternatives**: Trusting the prompt alone; comparing pixels, which shows that something changed but not that it is right.
+
+### 2026-12-24: A click may land on something that moves
+
+- **Choice**: Changed pixels under a target are accepted if they were moving on their own when the model looked and still are, and the same element is there. Each look takes a second picture for this.
+- **Why**: Every click on a playing video was refused as stale, at 6 to 10 seconds each. Requiring movement at both ends keeps refusing a page that was still loading.
+- **Rejected alternatives**: Dropping the pixel check without an accessibility tree; a tolerance for small changes, which a video exceeds.
+
+### 2026-12-24: Accessibility is on only while Kite runs
+
+- **Choice**: The overlay turns `org.a11y.Status.IsEnabled` on when it starts and off when it ends, if it was off before.
+- **Why**: Browsers show no controls without it, which left the model with pixels only. The owner does not want it on otherwise, since apps do extra work for it.
+- **Cost**: A browser started before Kite has to be restarted once to show its controls.
+- **Rejected alternatives**: Leaving it on; asking the user to set it.

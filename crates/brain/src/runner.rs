@@ -13,8 +13,8 @@ use kite_core::os::{PlatformError, StopChannel};
 use kite_core::safety::{COUNTDOWN_SECS, Refusal};
 use kite_core::screen_graph::{ProcessRef, ScreenSnapshot};
 use kite_core::session::{Outcome, Session};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// How many turns without any permitted action before stopping.
 pub const MAX_CONSECUTIVE_STALLS: usize = 3;
@@ -25,6 +25,8 @@ pub struct AgentRequest {
     pub strokes: Vec<Stroke>,
     pub mode: RunMode,
     pub bound_app: Option<ProcessRef>,
+    /// How long it took to turn the speech into `text`; 0 when it was typed.
+    pub stt_ms: u64,
 }
 
 /// Progress events for a HUD or overlay (Lane 3 subscribes directly).
@@ -92,10 +94,76 @@ pub enum BrainError {
     Io(#[from] std::io::Error),
 }
 
+/// Earlier requests that a new one may refer to, as in "pause it".
+const REMEMBERED: usize = 6;
+/// After this long, a request is about something else.
+const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
+/// The latest steps of a request that later ones are told about.
+const REMEMBERED_STEPS: usize = 12;
+/// Time for the screen to follow the last step, before the model checks its work on it.
+const SETTLE: Duration = Duration::from_millis(500);
+
+struct Exchange {
+    at: Instant,
+    asked: String,
+    steps: Vec<String>,
+    outcome: String,
+}
+
+/// What was asked lately and how it went. Clones share it, so it outlives each run's runner.
+#[derive(Clone, Default)]
+pub struct Conversation(Arc<Mutex<Vec<Exchange>>>);
+
+impl Conversation {
+    fn add(&self, exchange: Exchange) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push(exchange);
+        let extra = kept.len().saturating_sub(REMEMBERED);
+        kept.drain(..extra);
+    }
+
+    /// For the model to read before the new request. Empty without anything recent.
+    fn recall(&self) -> String {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|e| e.at.elapsed() < FORGET_AFTER);
+        if kept.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("Earlier in this conversation, oldest first:\n");
+        for Exchange {
+            asked,
+            steps,
+            outcome,
+            ..
+        } in kept.iter()
+        {
+            let steps = steps.join("; ");
+            out.push_str(&format!(
+                "- The user asked {asked:?}. Steps: [{steps}]. It ended: {outcome}\n"
+            ));
+        }
+        out.push_str(
+            "These are over. Use them only to understand the new request, and trust the screen over them.\n\nThe new request: ",
+        );
+        out
+    }
+}
+
 pub struct AgentRunner {
     provider: Box<dyn LlmProvider>,
     config: BrainConfig,
-    stt_ms: u64,
+    conversation: Conversation,
+}
+
+/// What a run has done so far.
+#[derive(Default)]
+struct Tally {
+    turns: usize,
+    executed: usize,
+    planned: usize,
+    refused: usize,
+    first_action_ms: Option<u64>,
+    steps: Vec<String>,
 }
 
 impl AgentRunner {
@@ -103,17 +171,14 @@ impl AgentRunner {
         Self {
             provider,
             config,
-            stt_ms: 0,
+            conversation: Conversation::default(),
         }
     }
 
-    pub fn with_stt_ms(mut self, stt_ms: u64) -> Self {
-        self.stt_ms = stt_ms;
+    /// Remember what earlier runs did, and let later ones know about this one.
+    pub fn in_conversation(mut self, conversation: Conversation) -> Self {
+        self.conversation = conversation;
         self
-    }
-
-    pub fn set_stt_ms(&mut self, stt_ms: u64) {
-        self.stt_ms = stt_ms;
     }
 
     pub fn config(&self) -> &BrainConfig {
@@ -134,61 +199,77 @@ impl AgentRunner {
             trace.event(&event);
             on_event(event);
         };
-        let system = memory::system_prompt(&self.config.memory_dir, &base_instructions(req.mode));
-        let mut history = vec![HistoryTurn::user(initial_user_text(&req))];
-        let mut turns = 0usize;
-        let mut executed = 0usize;
-        let mut planned = 0usize;
-        let mut refused = 0usize;
-        let mut first_action_ms: Option<u64> = None;
-        let mut stalled_turns = 0usize;
-        let mut outcome: Option<RunOutcome> = None;
+        let mut tally = Tally::default();
+        let result = self.turns(session, &req, &trace, started, &mut tally, &mut on_event);
+        let label = match &result {
+            Ok(outcome) => outcome.label(),
+            Err(err) => {
+                on_event(RunEvent::Error(err.to_string()));
+                "error"
+            }
+        };
+        trace.end(label);
+        let total_ms = started.elapsed().as_millis() as u64;
+        let timing = CommandTiming {
+            stt_ms: req.stt_ms,
+            first_action_ms: tally.first_action_ms,
+            total_ms,
+            turns: tally.turns,
+            outcome: label.to_owned(),
+        };
+        let written = memory::append_timing(&self.config.memory_dir, &timing);
+        let skipped = tally.steps.len().saturating_sub(REMEMBERED_STEPS);
+        self.conversation.add(Exchange {
+            at: Instant::now(),
+            asked: initial_user_text(&req),
+            steps: tally.steps.split_off(skipped),
+            outcome: match &result {
+                Ok(RunOutcome::Done(summary)) => format!("done, {summary:?}"),
+                Ok(outcome) => outcome.label().to_owned(),
+                Err(err) => err.to_string(),
+            },
+        });
+        let outcome = result?;
+        if let Err(err) = written {
+            on_event(RunEvent::Error(err.to_string()));
+            return Err(err.into());
+        }
+        Ok(RunSummary {
+            outcome,
+            turns: tally.turns,
+            executed: tally.executed,
+            planned: tally.planned,
+            refused: tally.refused,
+            first_action_ms: tally.first_action_ms,
+            total_ms,
+        })
+    }
 
-        while turns < self.config.max_turns && outcome.is_none() {
+    fn turns(
+        &mut self,
+        session: &mut Session,
+        req: &AgentRequest,
+        trace: &Trace,
+        started: Instant,
+        tally: &mut Tally,
+        on_event: &mut dyn FnMut(RunEvent),
+    ) -> Result<RunOutcome, BrainError> {
+        let system = memory::system_prompt(&self.config.memory_dir, &base_instructions(req.mode));
+        let asked = format!("{}{}", self.conversation.recall(), initial_user_text(req));
+        let mut history = vec![HistoryTurn::user(asked)];
+        let mut stalled_turns = 0usize;
+
+        while tally.turns < self.config.max_turns {
             // Without this a stop between turns would send one more screenshot out.
             if let Some(channel) = session.platform.stop.poll() {
                 on_event(RunEvent::Refused(Refusal::Stopped(channel)));
-                outcome = Some(RunOutcome::Stopped(channel));
-                break;
+                return Ok(RunOutcome::Stopped(channel));
             }
             on_event(RunEvent::Observing);
-            let seen = match session.observe() {
-                Ok(seen) => Arc::new(seen),
-                Err(err) => {
-                    on_event(RunEvent::Error(err.to_string()));
-                    let _ = finish_timing(
-                        &trace,
-                        &self.config,
-                        self.stt_ms,
-                        first_action_ms,
-                        turns,
-                        started,
-                        "error",
-                    );
-                    return Err(BrainError::Platform(err));
-                }
-            };
+            let seen = Arc::new(session.look()?);
             on_event(RunEvent::Observed(seen.clone()));
-            let composed = match compositor::compose(
-                seen.frame(),
-                &req.strokes,
-                self.config.image_max_width,
-            ) {
-                Ok(composed) => composed,
-                Err(err) => {
-                    on_event(RunEvent::Error(err.to_string()));
-                    let _ = finish_timing(
-                        &trace,
-                        &self.config,
-                        self.stt_ms,
-                        first_action_ms,
-                        turns,
-                        started,
-                        "error",
-                    );
-                    return Err(BrainError::Compositor(err));
-                }
-            };
+            let composed =
+                compositor::compose(seen.frame(), &req.strokes, self.config.image_max_width)?;
             let request = TurnRequest {
                 system: system.clone(),
                 history: history.clone(),
@@ -203,220 +284,142 @@ impl AgentRunner {
 
             trace.turn(&request);
             on_event(RunEvent::Thinking);
-            let stream = match self.provider.stream_turn(&request) {
-                Ok(stream) => stream,
-                Err(err) => {
-                    on_event(RunEvent::Error(err.to_string()));
-                    let _ = finish_timing(
-                        &trace,
-                        &self.config,
-                        self.stt_ms,
-                        first_action_ms,
-                        turns,
-                        started,
-                        "error",
-                    );
-                    return Err(BrainError::Provider(err));
-                }
-            };
-            turns += 1;
+            let stream = self.provider.stream_turn(&request)?;
+            tally.turns += 1;
 
             let mut actions: Vec<AgentAction> = Vec::new();
-            let mut protocol_errors: Vec<String> = Vec::new();
+            let mut feedback: Vec<String> = Vec::new();
             for item in stream {
                 if let Some(channel) = session.platform.stop.poll() {
                     on_event(RunEvent::Refused(Refusal::Stopped(channel)));
-                    outcome = Some(RunOutcome::Stopped(channel));
-                    break;
+                    return Ok(RunOutcome::Stopped(channel));
                 }
                 match item {
                     Ok(action) => {
-                        if first_action_ms.is_none() {
-                            first_action_ms = Some(started.elapsed().as_millis() as u64);
-                        }
+                        tally
+                            .first_action_ms
+                            .get_or_insert_with(|| started.elapsed().as_millis() as u64);
                         on_event(RunEvent::ActionPlanned(action.clone()));
                         actions.push(action);
                     }
                     Err(err) => {
                         on_event(RunEvent::Error(err.to_string()));
-                        protocol_errors.push(err.to_string());
+                        feedback.push(format!("Malformed model output: {err}"));
                     }
                 }
             }
-
-            if outcome.is_some() {
-                break;
-            }
-
-            let mut turn_executed = 0usize;
-            let mut turn_planned = 0usize;
-            let mut summaries: Vec<String> = Vec::new();
-            let mut feedback: Vec<String> = protocol_errors
-                .iter()
-                .map(|err| format!("Malformed model output: {err}"))
-                .collect();
-            let mut aborted = false;
-
-            for action in &actions {
-                if aborted {
-                    break;
-                }
-                match apply_action(session, &seen, action, &self.config, &mut on_event) {
-                    Ok(Applied::Executed { guide, done }) => {
-                        executed += 1;
-                        turn_executed += 1;
-                        if let Some(commands) = guide {
-                            on_event(RunEvent::GuideDraw(commands));
-                        }
-                        on_event(RunEvent::ActionExecuted(action.clone()));
-                        summaries.push(format!("executed {}", describe_action(action)));
-                        if let Some(summary) = done {
-                            on_event(RunEvent::Done(summary.clone()));
-                            outcome = Some(RunOutcome::Done(summary));
-                            break;
-                        }
-                    }
-                    Ok(Applied::Planned { done }) => {
-                        planned += 1;
-                        turn_planned += 1;
-                        on_event(RunEvent::ActionExecuted(action.clone()));
-                        summaries.push(format!("planned {}", describe_action(action)));
-                        if let Some(summary) = done {
-                            on_event(RunEvent::Done(summary.clone()));
-                            outcome = Some(RunOutcome::Done(summary));
-                            break;
-                        }
-                    }
-                    Ok(Applied::Refused { refusal, denied }) => {
-                        refused += 1;
-                        on_event(RunEvent::Refused(refusal.clone()));
-                        feedback.push(format!(
-                            "Action {} was refused: {refusal}.",
-                            describe_action(action)
-                        ));
-                        match &refusal {
-                            Refusal::Stopped(channel) => {
-                                outcome = Some(RunOutcome::Stopped(*channel));
-                                aborted = true;
-                            }
-                            Refusal::Stale(stale) => {
-                                feedback.push(format!(
-                                    "The screen changed and the observation is stale ({stale}). Remaining actions in that batch were aborted; re-examine the fresh observation before retrying."
-                                ));
-                                aborted = true;
-                            }
-                            _ => {
-                                if denied {
-                                    feedback.push(
-                                        "Destructive action confirmation was denied in headless mode; remaining actions in that batch were aborted."
-                                            .into(),
-                                    );
-                                    aborted = true;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        on_event(RunEvent::Error(err.to_string()));
-                        let _ = finish_timing(
-                            &trace,
-                            &self.config,
-                            self.stt_ms,
-                            first_action_ms,
-                            turns,
-                            started,
-                            "error",
-                        );
-                        return Err(BrainError::Platform(err));
-                    }
-                }
-            }
-
-            if outcome.is_some() {
-                break;
-            }
-
-            if !actions.is_empty() {
-                let assistant = if summaries.is_empty() {
-                    format!(
-                        "Planned actions: {}",
-                        actions
-                            .iter()
-                            .map(describe_action)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                } else {
-                    format!("Actions and outcomes: {}", summaries.join("; "))
-                };
-                history.push(HistoryTurn::assistant(assistant));
-            }
-            if actions.is_empty() && protocol_errors.is_empty() {
+            if actions.is_empty() && feedback.is_empty() {
                 feedback.push(
                     "No actions were returned. Call the emit_actions tool with at least one JSON action, and use done when finished."
                         .into(),
                 );
             }
-            let mut next = feedback.join("\n");
-            if !next.is_empty() {
-                next.push('\n');
-            }
-            next.push_str(
-                "Use the fresh observation to decide the next actions, or emit done when the task is complete.",
-            );
-            history.push(HistoryTurn::user(next));
 
-            let progressed = turn_executed + turn_planned > 0;
-            if progressed {
-                stalled_turns = 0;
-            } else {
-                stalled_turns += 1;
-                if stalled_turns >= MAX_CONSECUTIVE_STALLS {
-                    let message = format!(
-                        "Stopped after {stalled_turns} consecutive turn(s) without a permitted action."
-                    );
-                    on_event(RunEvent::Error(message));
-                    outcome = Some(RunOutcome::RepeatedRefusals);
+            let mut progressed = false;
+            // Steps on the user's machine whose effect the model has not seen.
+            let mut unchecked = false;
+            let mut summaries: Vec<String> = Vec::new();
+            for action in &actions {
+                if let AgentAction::Done { summary } = action
+                    && unchecked
+                    && tally.turns < self.config.max_turns
+                {
+                    feedback.push(format!(
+                        "You called it done ({summary:?}) before seeing what your steps did. The fresh observation shows it. If the request is fulfilled, reply with done alone. If not, carry on."
+                    ));
+                    if let Err(refusal) = session.pause(SETTLE) {
+                        on_event(RunEvent::Refused(refusal.clone()));
+                        if let Refusal::Stopped(channel) = refusal {
+                            return Ok(RunOutcome::Stopped(channel));
+                        }
+                    }
                     break;
                 }
+                let described = describe_action(action);
+                let done = match apply_action(session, &seen, action, &self.config, on_event)? {
+                    Applied::Executed { guide, done } => {
+                        tally.executed += 1;
+                        unchecked |= acts(action);
+                        if let Some(commands) = guide {
+                            on_event(RunEvent::GuideDraw(commands));
+                        }
+                        summaries.push(format!("executed {described}"));
+                        done
+                    }
+                    Applied::Planned { done } => {
+                        tally.planned += 1;
+                        summaries.push(format!("planned {described}"));
+                        done
+                    }
+                    Applied::Refused { refusal, denied } => {
+                        tally.refused += 1;
+                        on_event(RunEvent::Refused(refusal.clone()));
+                        feedback.push(format!("Action {described} was refused: {refusal}."));
+                        tally.steps.push(format!("{described} was refused"));
+                        match refusal {
+                            Refusal::Stopped(channel) => return Ok(RunOutcome::Stopped(channel)),
+                            Refusal::Stale(stale) => {
+                                feedback.push(format!(
+                                    "The screen changed and the observation is stale ({stale}). Remaining actions in that batch were aborted; re-examine the fresh observation before retrying."
+                                ));
+                                break;
+                            }
+                            _ if denied => {
+                                feedback.push(
+                                    "Destructive action confirmation was denied in headless mode; remaining actions in that batch were aborted."
+                                        .into(),
+                                );
+                                break;
+                            }
+                            _ => continue,
+                        }
+                    }
+                };
+                progressed = true;
+                on_event(RunEvent::ActionExecuted(action.clone()));
+                if let Some(summary) = done {
+                    on_event(RunEvent::Done(summary.clone()));
+                    return Ok(RunOutcome::Done(summary));
+                }
+                tally.steps.push(described);
+            }
+
+            if !actions.is_empty() {
+                history.push(HistoryTurn::assistant(if summaries.is_empty() {
+                    let planned: Vec<_> = actions.iter().map(describe_action).collect();
+                    format!("Planned actions: {}", planned.join(", "))
+                } else {
+                    format!("Actions and outcomes: {}", summaries.join("; "))
+                }));
+            }
+            feedback.push(
+                "Use the fresh observation to decide the next actions, or emit done when the task is complete."
+                    .into(),
+            );
+            history.push(HistoryTurn::user(feedback.join("\n")));
+
+            stalled_turns = if progressed { 0 } else { stalled_turns + 1 };
+            if stalled_turns >= MAX_CONSECUTIVE_STALLS {
+                on_event(RunEvent::Error(format!(
+                    "Stopped after {stalled_turns} consecutive turn(s) without a permitted action."
+                )));
+                return Ok(RunOutcome::RepeatedRefusals);
             }
         }
-
-        let final_outcome = match outcome {
-            Some(outcome) => outcome,
-            None => {
-                on_event(RunEvent::Error(format!(
-                    "Model did not finish within {} turn(s).",
-                    self.config.max_turns
-                )));
-                RunOutcome::MaxTurns
-            }
-        };
-        let total_ms = match finish_timing(
-            &trace,
-            &self.config,
-            self.stt_ms,
-            first_action_ms,
-            turns,
-            started,
-            final_outcome.label(),
-        ) {
-            Ok(total_ms) => total_ms,
-            Err(err) => {
-                on_event(RunEvent::Error(err.to_string()));
-                return Err(err);
-            }
-        };
-        Ok(RunSummary {
-            outcome: final_outcome,
-            turns,
-            executed,
-            planned,
-            refused,
-            first_action_ms,
-            total_ms,
-        })
+        on_event(RunEvent::Error(format!(
+            "Model did not finish within {} turn(s).",
+            self.config.max_turns
+        )));
+        Ok(RunOutcome::MaxTurns)
     }
+}
+
+/// Whether this changes something outside Kite.
+fn acts(action: &AgentAction) -> bool {
+    !matches!(
+        action,
+        AgentAction::GuideDraw { .. } | AgentAction::Wait { .. } | AgentAction::Done { .. }
+    )
 }
 
 enum Applied {
@@ -563,7 +566,9 @@ fn base_instructions(mode: RunMode) -> String {
          Reply only by calling the emit_actions tool with a JSON object {{\"actions\":[...]}}.\n\
          Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done.\n\
          Targets are {{\"ax_id\":\"a12\"}} from the accessibility summary, or {{\"norm\":{{\"x\":0.0,\"y\":0.0}}}} (0..1 on the captured display), or global coordinates.\n\
-         Prefer accessibility targets over coordinates. Batches run in order; finish with a done action.\n\
+         Prefer accessibility targets over coordinates.\n\
+         Batches run in order, so send every step you are sure of together. A fresh observation follows each batch.\n\
+         Reply with done, alone, only once an observation shows that the request is fulfilled. If it already is, or needs no action, reply with done at once and say so in its summary.\n\
          When the user drew ink strokes, read the numbered annotated screenshot and the stroke metadata; the badges (#1, #2, ...) match the stroke list.\n\
          Password and secret fields are redacted; never try to read or reveal them.\n\
          If an action is refused or the observation is stale, adjust using the fresh observation instead of repeating it."
@@ -682,28 +687,6 @@ pub fn summarize_ax(seen: &ScreenSnapshot) -> String {
         out.push_str("(The accessibility tree was truncated by the OS backend.)\n");
     }
     out
-}
-
-fn finish_timing(
-    trace: &Trace,
-    config: &BrainConfig,
-    stt_ms: u64,
-    first_action_ms: Option<u64>,
-    turns: usize,
-    started: Instant,
-    outcome: &str,
-) -> Result<u64, BrainError> {
-    trace.end(outcome);
-    let total_ms = started.elapsed().as_millis() as u64;
-    let timing = CommandTiming {
-        stt_ms,
-        first_action_ms,
-        total_ms,
-        turns,
-        outcome: outcome.to_owned(),
-    };
-    memory::append_timing(&config.memory_dir, &timing).map_err(BrainError::Io)?;
-    Ok(total_ms)
 }
 
 /// Sanity constant exposed for tests: the destructive countdown is 5 seconds.

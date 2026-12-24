@@ -71,7 +71,11 @@ impl Hub {
     }
 
     pub(crate) fn dispatch(&self, msg: UiMsg) {
-        if let Some(intent) = self.change(|ui| ui.update(msg)) {
+        self.act(|ui| ui.update(msg));
+    }
+
+    fn act(&self, f: impl FnOnce(&mut UiState) -> Option<UserIntent>) {
+        if let Some(intent) = self.change(f) {
             // The application may already have stopped listening while shutting down.
             let _ = self.intents.send(intent);
         }
@@ -235,9 +239,9 @@ impl OverlayController {
         self.hub.move_cursor(to);
     }
 
-    /// The run is over, however it ended.
+    /// The run is over, however it ended. Another may follow at once.
     pub fn end_run(&self) {
-        self.hub.change(UiState::end_run);
+        self.hub.act(UiState::end_run);
     }
 
     /// Fold the command bar, or open it ready to type.

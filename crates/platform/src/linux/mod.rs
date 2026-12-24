@@ -16,6 +16,7 @@ use kite_core::os::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use atspi::SharedControls;
 pub use stop::{arm_stop, request_stop};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

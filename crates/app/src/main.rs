@@ -459,7 +459,7 @@ fn resolve_request(
     audio: Option<&Path>,
     stt: &dyn SttProvider,
     bound_app: Option<ProcessRef>,
-) -> Result<(AgentRequest, u64), Box<dyn Error>> {
+) -> Result<AgentRequest, Box<dyn Error>> {
     let mut strokes = Vec::new();
     let mut text_parts: Vec<String> = Vec::new();
     if !text.trim().is_empty() {
@@ -485,15 +485,13 @@ fn resolve_request(
             text_parts.push(transcript.to_owned());
         }
     }
-    Ok((
-        AgentRequest {
-            text: text_parts.join(" "),
-            strokes,
-            mode,
-            bound_app,
-        },
+    Ok(AgentRequest {
+        text: text_parts.join(" "),
+        strokes,
+        mode,
+        bound_app,
         stt_ms,
-    ))
+    })
 }
 
 fn fake_turn(mode: RunMode) -> Vec<AgentAction> {
@@ -555,7 +553,13 @@ fn platform(fake: bool) -> Platform {
 
 fn provider(config: &BrainConfig, mode: RunMode, fake: bool) -> Box<dyn LlmProvider> {
     if fake {
-        Box::new(ScriptedFakeProvider::new(vec![fake_turn(mode)]))
+        Box::new(ScriptedFakeProvider::new(vec![
+            fake_turn(mode),
+            // After its look at what the steps did.
+            vec![AgentAction::Done {
+                summary: "fake run complete".into(),
+            }],
+        ]))
     } else {
         provider_from_config(&config.provider)
     }
@@ -624,7 +628,7 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
     let gate = gate(mode, bound_app)?;
 
     let stt = stt_provider(&config.stt);
-    let (request, stt_ms) = resolve_request(
+    let request = resolve_request(
         mode,
         args.text,
         args.bundle.as_deref(),
@@ -633,7 +637,7 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
         bound_app,
     )?;
     let provider = provider(&config, mode, args.fake);
-    let mut runner = AgentRunner::new(provider, config).with_stt_ms(stt_ms);
+    let mut runner = AgentRunner::new(provider, config);
     let mut session = Session::new(platform, gate);
     let summary = runner.run(&mut session, request, |event| match event {
         RunEvent::Observing => println!("observing..."),
@@ -735,7 +739,7 @@ mod tests {
         bundle.write(&package).unwrap();
 
         let stt = kite_core::fakes::FakeSttProvider("ignored".into());
-        let (request, stt_ms) = resolve_request(
+        let request = resolve_request(
             RunMode::Guide,
             String::new(),
             Some(&package),
@@ -748,13 +752,13 @@ mod tests {
         assert_eq!(request.text, "click save");
         assert_eq!(request.strokes, vec![stroke]);
         assert_eq!(request.bound_app, Some(fakes::APP));
-        assert_eq!(stt_ms, 0);
+        assert_eq!(request.stt_ms, 0);
     }
 
     #[test]
     fn explicit_text_audio_and_bundle_combine_and_stt_is_timed() {
         let stt = kite_core::fakes::FakeSttProvider("carry on".into());
-        let (request, _) = resolve_request(
+        let request = resolve_request(
             RunMode::Drive,
             "do this".into(),
             None,

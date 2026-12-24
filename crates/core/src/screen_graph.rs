@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const TILE: u32 = 32;
+/// How many tiles away something that moves still counts as beside a point.
+const NEAR: u32 = 2;
 pub const REDACTED: &str = "[redacted]";
 
 /// One display's pixels, tightly packed RGB8.
@@ -296,6 +298,15 @@ fn is_secret(n: &AxNode) -> bool {
     holds_text && LABELS.iter().any(|l| name.contains(l))
 }
 
+fn black_out_secrets(frame: &mut Frame, tree: &AxTree, display: &DisplayRect) {
+    for node in tree.nodes().iter().filter(|n| n.sensitive) {
+        if let Some(bounds) = node.bounds {
+            let area = frame.pixels(&bounds, &display.rect);
+            frame.fill(area, [0; 3]);
+        }
+    }
+}
+
 fn redact(n: &mut AxNode) {
     n.sensitive = true;
     n.name = REDACTED.into();
@@ -313,6 +324,8 @@ pub struct ScreenSnapshot {
     frame: Frame,
     tiles: TileGrid,
     dirty: Option<PixelRect>,
+    /// Which tiles changed again right after `frame`, with nobody acting. Empty if unknown.
+    moving: Vec<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -344,12 +357,7 @@ impl ScreenSnapshot {
         mut frame: Frame,
         tiles: &mut TileGrid,
     ) -> Self {
-        for node in tree.nodes().iter().filter(|n| n.sensitive) {
-            if let Some(bounds) = node.bounds {
-                let area = frame.pixels(&bounds, &display.rect);
-                frame.fill(area, [0; 3]);
-            }
-        }
+        black_out_secrets(&mut frame, &tree, &display);
         let dirty = tiles.update(&frame);
         Self {
             displays,
@@ -359,7 +367,33 @@ impl ScreenSnapshot {
             frame,
             tiles: tiles.clone(),
             dirty,
+            moving: Vec::new(),
         }
+    }
+
+    /// Compare with a frame captured right after this one.
+    pub fn note_movement(&mut self, mut later: Frame) {
+        black_out_secrets(&mut later, &self.tree, &self.display);
+        let mut tiles = self.tiles.clone();
+        let before = tiles.revision;
+        tiles.update(&later);
+        self.moving = tiles.tiles.iter().map(|t| t.revision > before).collect();
+    }
+
+    pub fn moves(&self) -> bool {
+        self.moving.contains(&true)
+    }
+
+    /// Does anything move on its own at this pixel or just beside it? Parts of a video stand
+    /// still for a moment.
+    fn moves_near(&self, x: u32, y: u32) -> bool {
+        let near = |at: u32| (at / TILE).saturating_sub(NEAR)..=at / TILE + NEAR;
+        let cols = self.tiles.width.div_ceil(TILE);
+        near(y).any(|row| {
+            near(x)
+                .filter(|col| *col < cols)
+                .any(|col| self.moving.get((row * cols + col) as usize) == Some(&true))
+        })
     }
 
     pub fn frame(&self) -> &Frame {
@@ -384,21 +418,27 @@ impl ScreenSnapshot {
         }
     }
 
-    /// Are the pixels under `p` the ones this snapshot saw?
+    /// Are the pixels under `p` the ones this snapshot saw? Where they were moving on their own
+    /// and still are, as in a video, they need not be, as long as the same element is there.
     pub fn check_point(&self, now: &Self, p: GlobalPt) -> Result<(), Stale> {
         if self.display.name != now.display.name || self.display.rect != now.display.rect {
             return Err(Stale::Display);
         }
-        let tile = |s: &Self| {
+        let look = |s: &Self| {
             if !s.display.rect.contains(p) {
                 return None;
             }
             let at = GlobalRect::new(p.x, p.y, 0.0, 0.0);
             let px = s.frame.pixels(&at, &s.display.rect);
-            s.tiles.tile_at(px.x, px.y).copied()
+            Some((*s.tiles.tile_at(px.x, px.y)?, s.moves_near(px.x, px.y)))
         };
-        match (tile(self), tile(now)) {
-            (Some(a), Some(b)) if a == b => Ok(()),
+        match (look(self), look(now)) {
+            (Some((a, _)), Some((b, _))) if a == b => Ok(()),
+            (Some((_, true)), Some((_, true))) => match (self.tree.at(p), now.tree.at(p)) {
+                (None, None) => Ok(()),
+                (Some(a), Some(b)) if a.id == b.id => self.check_node(now, &a.id),
+                _ => Err(Stale::Tile),
+            },
             (Some(_), Some(_)) => Err(Stale::Tile),
             _ => Err(Stale::OffDisplay),
         }

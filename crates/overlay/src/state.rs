@@ -137,7 +137,17 @@ pub struct UiState {
     /// Global keys that stop the agent right now, the easiest last. The countdown names one,
     /// so a key that does not work must not be in here.
     pub stop_keys: Vec<String>,
+    /// The last thing said hands-free during the run, for when it is over.
+    next: Option<Speech>,
     countdowns: u64,
+}
+
+/// Words the user said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Speech {
+    pub words: String,
+    /// How long the transcription took.
+    pub ms: u64,
 }
 
 /// Something the user did.
@@ -151,13 +161,13 @@ pub enum UiMsg {
     /// Push-to-talk: listen while held.
     HoldVoice(bool),
     /// Recognised speech: listening is over, and the prompt with these words runs.
-    Transcript(String),
+    Transcript(Speech),
     /// Listening is over without any words, and why.
     VoiceFailed(String),
     /// Hands-free: someone spoke, and the words are on their way.
     Spoke,
     /// Hands-free: the words, or why there are none. Listening goes on.
-    Heard(Result<String, String>),
+    Heard(Result<Speech, String>),
     TogglePen,
     StrokeDrawn {
         display: String,
@@ -232,6 +242,7 @@ impl UiState {
             models: BTreeMap::new(),
             capturing: false,
             stop_keys: Vec::new(),
+            next: None,
             countdowns: 0,
         }
     }
@@ -267,7 +278,7 @@ impl UiState {
             UiMsg::ToggleVoice => return self.listen(self.hud.voice == Voice::Off),
             UiMsg::HoldVoice(_) if hud.hands_free => {}
             UiMsg::HoldVoice(held) => return self.listen(held),
-            UiMsg::Transcript(words) => {
+            UiMsg::Transcript(Speech { words, ms }) => {
                 hud.voice = Voice::Off;
                 hud.add_words(&words);
                 self.set_status(Tone::Normal, "");
@@ -275,7 +286,7 @@ impl UiState {
                     return None;
                 }
                 self.hear(&words);
-                let run = self.submit();
+                let run = self.submit(ms);
                 if run.is_none() {
                     self.log(Tone::You, words.trim());
                 }
@@ -289,7 +300,7 @@ impl UiState {
             UiMsg::Heard(answer) if hud.hands_free => {
                 hud.voice = Voice::Listening;
                 match answer {
-                    Ok(words) => return self.overhear(words.trim()),
+                    Ok(speech) => return self.overhear(speech),
                     Err(why) => self.voice_error(why),
                 }
             }
@@ -320,7 +331,7 @@ impl UiState {
                     self.scene.strokes.extend(strokes);
                 }
             }
-            UiMsg::Submit => return self.submit(),
+            UiMsg::Submit => return self.submit(0),
             UiMsg::Stop | UiMsg::CancelCountdown => return self.stop(),
             UiMsg::Escape if hud.running => return self.stop(),
             UiMsg::Escape if hud.pen_active => hud.pen_active = false,
@@ -365,6 +376,7 @@ impl UiState {
     /// Stop the run, or the countdown it is waiting on. A Cancel that arrives just after its
     /// countdown ended still stops the run; without a run there is nothing to stop.
     fn stop(&mut self) -> Option<UserIntent> {
+        self.next = None;
         if !self.hud.running {
             return None;
         }
@@ -401,18 +413,26 @@ impl UiState {
         self.set_status(Tone::Error, why);
     }
 
-    /// Hands-free words run on their own, and never touch what is typed. Words that cannot run
-    /// are only shown: talk during a run is not meant for the next one.
-    fn overhear(&mut self, words: &str) -> Option<UserIntent> {
+    /// Hands-free words run on their own, and never touch what is typed. During a run they wait
+    /// for its end, and only the last of them: people repeat themselves and change their mind.
+    fn overhear(&mut self, speech: Speech) -> Option<UserIntent> {
+        let words = speech.words.trim().to_owned();
         if words.is_empty() {
             return None;
         }
-        self.hear(words);
-        if self.hud.running || self.settings_open {
-            self.log(Tone::You, words);
-            return if means_stop(words) { self.stop() } else { None };
+        self.hear(&words);
+        self.log(Tone::You, words.clone());
+        if self.hud.running && means_stop(&words) {
+            return self.stop();
         }
-        Some(self.start_run(words.to_owned()))
+        if self.settings_open {
+            return None;
+        }
+        if self.hud.running {
+            self.next = Some(speech);
+            return None;
+        }
+        Some(self.start_run(words, speech.ms))
     }
 
     fn add_stroke(&mut self, display: String, stroke: Stroke) {
@@ -431,7 +451,7 @@ impl UiState {
         }
     }
 
-    fn submit(&mut self) -> Option<UserIntent> {
+    fn submit(&mut self, stt_ms: u64) -> Option<UserIntent> {
         if self.hud.voice != Voice::Off && !self.hud.hands_free && !self.hud.running {
             return self.listen(false);
         }
@@ -444,18 +464,19 @@ impl UiState {
             return None;
         }
         self.hud.prompt.clear();
-        Some(self.start_run(text))
-    }
-
-    fn start_run(&mut self, text: String) -> UserIntent {
         if !text.is_empty() {
             self.log(Tone::You, text.clone());
         }
+        Some(self.start_run(text, stt_ms))
+    }
+
+    fn start_run(&mut self, text: String, stt_ms: u64) -> UserIntent {
         let request = AgentRequest {
             text,
             strokes: std::mem::take(&mut self.scene.strokes),
             mode: self.hud.mode,
             bound_app: None,
+            stt_ms,
         };
         self.scene.annotations.clear();
         self.scene.cursor = None;
@@ -503,6 +524,7 @@ impl UiState {
                 self.set_status(Tone::Normal, "Counting down");
             }
             RunEvent::Refused(Refusal::Stopped(channel)) => {
+                self.next = None;
                 let text = format!("Stopped by {channel}");
                 self.log(Tone::Normal, text.clone());
                 self.set_status(Tone::Normal, text);
@@ -524,11 +546,15 @@ impl UiState {
     }
 
     /// The run is over, however it ended. No event says so: a model's bad output is an
-    /// `Error` in the middle of a run, and a stopped run has no `Done`.
-    pub fn end_run(&mut self) {
+    /// `Error` in the middle of a run, and a stopped run has no `Done`. Starts what was said
+    /// meanwhile, unless the run was stopped.
+    #[must_use]
+    pub fn end_run(&mut self) -> Option<UserIntent> {
         self.hud.running = false;
         self.hud.countdown = None;
         self.scene.cursor = None;
+        let Speech { words, ms } = self.next.take()?;
+        Some(self.start_run(words.trim().to_owned(), ms))
     }
 
     pub fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
@@ -744,7 +770,7 @@ mod tests {
     use kite_core::action::MouseButton;
     use kite_core::coords::NormPt;
     use kite_core::fakes;
-    use kite_core::safety::Refusal;
+    use kite_core::os::StopChannel;
     use kite_core::screen_graph::TileGrid;
 
     fn ui() -> UiState {
@@ -767,6 +793,13 @@ mod tests {
             target,
             button: MouseButton::Left,
             count: 1,
+        }
+    }
+
+    fn speech(words: &str) -> Speech {
+        Speech {
+            words: words.into(),
+            ms: 0,
         }
     }
 
@@ -936,7 +969,7 @@ mod tests {
         ui.apply_run_event(&RunEvent::Error("No model".into()));
         assert!(ui.hud.running, "Stop must work until the run is over");
         assert_eq!(ui.hud.status.tone, Tone::Error);
-        ui.end_run();
+        assert_eq!(ui.end_run(), None);
         assert!(!ui.hud.running && ui.scene.cursor.is_none());
     }
 
@@ -953,7 +986,7 @@ mod tests {
             assert_eq!(ui.update(msg.clone()), Some(UserIntent::CancelCountdown));
             // Too late for the banner, not too late to stop.
             assert_eq!(ui.update(msg.clone()), Some(UserIntent::Stop));
-            ui.end_run();
+            assert_eq!(ui.end_run(), None);
             assert_eq!(ui.update(msg), None);
         }
     }
@@ -971,7 +1004,7 @@ mod tests {
         assert_eq!(ui.update(UiMsg::Submit), Some(UserIntent::Voice(false)));
         assert_eq!(ui.update(UiMsg::HoldVoice(false)), None, "already released");
         let Some(UserIntent::Run { request, .. }) =
-            ui.update(UiMsg::Transcript(" click save ".into()))
+            ui.update(UiMsg::Transcript(speech(" click save ")))
         else {
             panic!("the words start the run");
         };
@@ -982,18 +1015,18 @@ mod tests {
     fn speech_that_cannot_run_is_kept_and_silence_runs_nothing() {
         let mut ui = ui();
         ui.update(UiMsg::SetPrompt("typed".into()));
-        assert_eq!(ui.update(UiMsg::Transcript("  ".into())), None);
+        assert_eq!(ui.update(UiMsg::Transcript(speech("  "))), None);
         ui.update(UiMsg::ToggleVoice);
         ui.update(UiMsg::VoiceFailed("No microphone".into()));
         assert!(ui.hud.log_open && ui.hud.log.back().unwrap().text == "No microphone");
 
         ui.update(UiMsg::OpenSettings);
-        assert_eq!(ui.update(UiMsg::Transcript("words".into())), None);
+        assert_eq!(ui.update(UiMsg::Transcript(speech("words"))), None);
         assert_eq!(ui.hud.prompt, "typed words");
         assert_eq!(ui.hud.status.text, "Close Settings first");
         ui.update(UiMsg::CloseSettings);
         assert!(ui.update(UiMsg::Submit).is_some());
-        assert_eq!(ui.update(UiMsg::Transcript("during a run".into())), None);
+        assert_eq!(ui.update(UiMsg::Transcript(speech("during a run"))), None);
     }
 
     #[test]
@@ -1007,7 +1040,7 @@ mod tests {
         assert_eq!(ui.update(UiMsg::HoldVoice(false)), None);
 
         ui.update(UiMsg::SetPrompt("half typed".into()));
-        let heard = |words: &str| UiMsg::Heard(Ok(words.into()));
+        let heard = |words: &str| UiMsg::Heard(Ok(speech(words)));
         ui.update(UiMsg::Spoke);
         assert_eq!(ui.update(heard("")), None);
         let Some(UserIntent::Run { request, .. }) = ui.update(heard(" Click save. ")) else {
@@ -1020,8 +1053,22 @@ mod tests {
         assert_eq!(ui.update(heard("Don't stop there")), None);
         assert_eq!(ui.hud.log.back().unwrap().text, "Don't stop there");
         assert_eq!(ui.update(heard("Stop, please!")), Some(UserIntent::Stop));
-        ui.end_run();
+        assert_eq!(ui.end_run(), None, "a stop drops what was said before it");
         assert_eq!(ui.hud.voice, Voice::Listening, "still, after a run");
+
+        assert!(ui.update(heard("play it")).is_some());
+        assert_eq!(ui.update(heard("Pause")), None);
+        assert_eq!(ui.update(heard("Pause the video")), None);
+        let Some(UserIntent::Run { request, .. }) = ui.end_run() else {
+            panic!("the last words wait for the end of the run");
+        };
+        assert_eq!(request.text, "Pause the video");
+        assert!(ui.hud.running);
+        ui.update(heard("and louder"));
+        ui.apply_run_event(&RunEvent::Refused(Refusal::Stopped(
+            StopChannel::PhysicalInput,
+        )));
+        assert_eq!(ui.end_run(), None, "nor after the user took over");
 
         // Paused by hand, it neither hears nor comes back when other settings are saved.
         let pause = ui.update(UiMsg::ToggleVoice);

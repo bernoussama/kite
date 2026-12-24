@@ -467,7 +467,8 @@ fn destructive_chord(mods: &[Modifier], key: &str) -> Option<String> {
         "backspace" => has(Ctrl) || has(Alt) || has(Super),
         "f4" => has(Alt),
         "q" | "w" => has(Ctrl) || has(Super),
-        k if is_enter(k) => has(Ctrl) || has(Super),
+        // Sends a message. Super does so only on a Mac; elsewhere it is the desktop's own key.
+        k if is_enter(k) => has(Ctrl) || (cfg!(target_os = "macos") && has(Super)),
         _ => false,
     };
     hit.then(|| format!("{mods:?} + {key} can delete, close or send"))
@@ -775,6 +776,8 @@ mod tests {
             click(fakes::SAVE),
             typed("farm dropdown payload"),
             chord(&[], "Return"),
+            #[cfg(not(target_os = "macos"))]
+            chord(&[Modifier::Super], "Return"),
             chord(&[Modifier::Ctrl], "c"),
         ] {
             assert!(!needs(&action), "should not confirm {action:?}");
@@ -881,6 +884,28 @@ mod tests {
             &mut grid,
         );
         assert_eq!(stale(&repainted, &click(fakes::SAVE)), Stale::Tile);
+
+        // A video there repaints all the time, but a page that was still loading has stopped.
+        let mut later = repainted.now.frame().clone();
+        later.fill(PixelRect { x, y, w: 1, h: 1 }, [7, 7, 7]);
+        let mut video = World::new();
+        (video.seen, video.now) = (repainted.seen.clone(), repainted.now.clone());
+        video.seen.note_movement(later.clone());
+        assert_eq!(stale(&video, &click(fakes::SAVE)), Stale::Tile);
+        video.now.note_movement(later);
+        let on_video = SafetyGate::drive().evaluate(&click(fakes::SAVE), &video.ctx());
+        assert!(matches!(on_video, Verdict::Allow(_)), "{on_video:?}");
+        video.edit(|n| {
+            if n.id == fakes::SAVE {
+                n.name = "Skip ad".into();
+            }
+        });
+        let by_point = AgentAction::Click {
+            target: Target::Global(save),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert_eq!(stale(&video, &by_point), Stale::Node(fakes::SAVE.into()));
         let elsewhere = SafetyGate::drive().evaluate(&click(fakes::EMAIL), &repainted.ctx());
         assert!(matches!(elsewhere, Verdict::Allow(_)), "{elsewhere:?}");
     }

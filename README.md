@@ -31,6 +31,12 @@ words arrive, together with anything already typed or drawn:
 Anything destructive counts down for five seconds first. Cancel, Stop, the stop hotkey and
 `kite stop` all prevent it. "Open annotation" next to the pen loads a `.hexannotation` package.
 
+Kite remembers your last six requests for 15 minutes, so "now pause it" works. Nothing of that is saved.
+
+On Linux the overlay turns the desktop's accessibility setting on while it runs, and off again when it stops, so
+that apps describe their buttons to it. **Restart your browser once after starting Kite**: browsers only look at
+the setting when they start.
+
 ### Hotkeys
 
 | Default | Does |
@@ -127,8 +133,8 @@ What Kite heard is shown in every mode: in the bar, over the folded orb for a fe
 
 **Hands-free:** set Listen to Always in Settings and just talk. A small voice detector on this machine watches
 the microphone, and only speech is transcribed; silence and typing are dropped. One second of silence ends a
-sentence and runs it. Say "stop" to end a run; anything else you say during a run is shown but not acted on. The
-microphone button pauses and resumes listening.
+sentence and runs it. Say "stop" to end a run; the last other thing you say during a run starts when it is over.
+The microphone button pauses and resumes listening.
 
 Hands-free acts on anyone it hears, a video or a colleague included, and each request sends a picture of the
 screen to your model. Guide is a safer mode for it than Drive.

@@ -643,7 +643,7 @@ impl CliProvider {
         prompt.push_str(
             "\nRespond with ONLY one JSON object of the form {\"actions\":[...]} matching the emit_actions schema. \
              Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done. \
-             End the task with a done action. No prose, no markdown fences.\n",
+             Reply with done, alone, once the observation shows that the request is fulfilled. No prose, no markdown fences.\n",
         );
         prompt.push_str("Action schema:\n");
         prompt.push_str(&protocol::actions_schema().to_string());
