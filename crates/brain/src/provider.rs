@@ -1,0 +1,1021 @@
+//! LLM providers: OpenAI-compatible Chat Completions (streaming), Anthropic
+//! Messages (streaming), `claude` / `codex` CLI subprocesses, and a scripted fake
+//! for deterministic tests.
+
+use crate::compositor::StrokeMeta;
+use crate::config::{CliTool, ProviderConfig};
+pub use crate::protocol::TOOL_NAME;
+use crate::protocol::{self, AnthropicSseParser, OpenAiSseParser, ProtocolEvent};
+use base64::Engine;
+use kite_core::action::AgentAction;
+use kite_core::screen_graph::PixelRect;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryTurn {
+    pub role: Role,
+    pub text: String,
+}
+
+impl HistoryTurn {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            text: text.into(),
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            text: text.into(),
+        }
+    }
+}
+
+/// Everything a provider needs for one model turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnRequest {
+    pub system: String,
+    pub history: Vec<HistoryTurn>,
+    pub ax_summary: String,
+    pub dirty: Option<PixelRect>,
+    pub clean_jpeg: Vec<u8>,
+    pub annotated_jpeg: Option<Vec<u8>>,
+    pub stroke_meta: Vec<StrokeMeta>,
+    pub max_tokens: u32,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("provider HTTP error: {0}")]
+    Http(String),
+    #[error("provider returned HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("missing API key environment variable {0}")]
+    MissingKey(String),
+    #[error("provider protocol error: {0}")]
+    Protocol(String),
+    #[error("provider CLI error: {0}")]
+    Cli(String),
+}
+
+pub type ActionResult = Result<AgentAction, ProviderError>;
+
+pub trait LlmProvider {
+    /// Stream actions for one turn as they arrive.
+    fn stream_turn<'a>(
+        &'a self,
+        request: &TurnRequest,
+    ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError>;
+}
+
+pub fn provider_from_config(config: &ProviderConfig) -> Box<dyn LlmProvider> {
+    match config {
+        ProviderConfig::OpenAiCompat {
+            base_url,
+            api_key_env,
+            model,
+        } => Box::new(OpenAiCompatProvider::new(
+            base_url.clone(),
+            api_key_env.clone(),
+            model.clone(),
+        )),
+        ProviderConfig::Anthropic {
+            base_url,
+            api_key_env,
+            model,
+        } => Box::new(AnthropicProvider::new(
+            base_url.clone(),
+            api_key_env.clone(),
+            model.clone(),
+        )),
+        ProviderConfig::Cli { tool, model } => Box::new(CliProvider::new(*tool, model.clone())),
+    }
+}
+
+/// The observation block sent with each turn.
+pub fn observation_text(req: &TurnRequest) -> String {
+    let mut text = String::from("Current observation:\n");
+    text.push_str(req.ax_summary.trim());
+    text.push('\n');
+    if let Some(dirty) = req.dirty {
+        text.push_str(&format!(
+            "\nDirty rect (pixels): x={} y={} w={} h={}\n",
+            dirty.x, dirty.y, dirty.w, dirty.h
+        ));
+    }
+    if !req.stroke_meta.is_empty() {
+        text.push_str(&format!(
+            "\nUser ink annotations: {} stroke(s). The numbered badges on the annotated image match this metadata (normalized bbox [x0, y0, x1, y1]):\n",
+            req.stroke_meta.len()
+        ));
+        for meta in &req.stroke_meta {
+            text.push_str(&format!(
+                "  #{}: bbox=[{:.4}, {:.4}, {:.4}, {:.4}] points={} t={}..{}ms\n",
+                meta.index + 1,
+                meta.bbox[0],
+                meta.bbox[1],
+                meta.bbox[2],
+                meta.bbox[3],
+                meta.points,
+                meta.t0,
+                meta.t1
+            ));
+        }
+    }
+    if req.clean_jpeg.is_empty() && req.annotated_jpeg.is_none() {
+        text.push_str("\nNo screenshot is attached.\n");
+    } else if req.annotated_jpeg.is_some() {
+        text.push_str(
+            "\nImages follow: the clean screenshot first, then the same screen annotated with the user's numbered ink strokes.\n",
+        );
+    } else {
+        text.push_str("\nThe attached image is the screenshot of the current screen.\n");
+    }
+    text
+}
+
+fn api_key(env_name: &str) -> Result<Option<String>, ProviderError> {
+    let name = env_name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        _ => Err(ProviderError::MissingKey(name.to_owned())),
+    }
+}
+
+fn snippet(text: &str, max: usize) -> String {
+    let single = text.replace(['\r', '\n'], " ");
+    if single.chars().count() <= max {
+        single
+    } else {
+        let mut out: String = single.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn data_url(jpeg: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    format!("data:image/jpeg;base64,{encoded}")
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+fn events_into_results(events: Vec<ProtocolEvent>) -> Vec<ActionResult> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            ProtocolEvent::Action(action) => Ok(action),
+            ProtocolEvent::Error(message) => Err(ProviderError::Protocol(message)),
+        })
+        .collect()
+}
+
+fn openai_messages(req: &TurnRequest) -> Vec<Value> {
+    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    for turn in &req.history {
+        messages.push(json!({
+            "role": role_str(turn.role),
+            "content": turn.text,
+        }));
+    }
+    let obs = observation_text(req);
+    let mut has_image = false;
+    let mut parts = vec![json!({"type": "text", "text": obs})];
+    if !req.clean_jpeg.is_empty() {
+        has_image = true;
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {"url": data_url(&req.clean_jpeg)}
+        }));
+    }
+    if let Some(annotated) = &req.annotated_jpeg
+        && !annotated.is_empty()
+    {
+        has_image = true;
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {"url": data_url(annotated)}
+        }));
+    }
+    if has_image {
+        messages.push(json!({"role": "user", "content": parts}));
+    } else {
+        messages.push(json!({"role": "user", "content": obs}));
+    }
+    messages
+}
+
+fn anthropic_messages(req: &TurnRequest) -> Vec<Value> {
+    let mut messages: Vec<Value> = req
+        .history
+        .iter()
+        .map(|turn| {
+            json!({
+                "role": role_str(turn.role),
+                "content": [{"type": "text", "text": turn.text}]
+            })
+        })
+        .collect();
+    let mut blocks = vec![json!({"type": "text", "text": observation_text(req)})];
+    if !req.clean_jpeg.is_empty() {
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": base64::engine::general_purpose::STANDARD.encode(&req.clean_jpeg)
+            }
+        }));
+    }
+    if let Some(annotated) = &req.annotated_jpeg
+        && !annotated.is_empty()
+    {
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": base64::engine::general_purpose::STANDARD.encode(annotated)
+            }
+        }));
+    }
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        content.extend(blocks);
+        return messages;
+    }
+    messages.push(json!({"role": "user", "content": blocks}));
+    messages
+}
+
+fn chat_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_owned()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+fn messages_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/messages") {
+        base.to_owned()
+    } else {
+        format!("{base}/messages")
+    }
+}
+
+fn http_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+}
+
+trait StreamParser {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<ProtocolEvent>;
+    fn finish(&mut self) -> Vec<ProtocolEvent>;
+}
+
+impl StreamParser for OpenAiSseParser {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<ProtocolEvent> {
+        OpenAiSseParser::feed(self, chunk)
+    }
+    fn finish(&mut self) -> Vec<ProtocolEvent> {
+        OpenAiSseParser::finish(self)
+    }
+}
+
+impl StreamParser for AnthropicSseParser {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<ProtocolEvent> {
+        AnthropicSseParser::feed(self, chunk)
+    }
+    fn finish(&mut self) -> Vec<ProtocolEvent> {
+        AnthropicSseParser::finish(self)
+    }
+}
+
+struct SseStreamIter<P: StreamParser> {
+    reader: Box<dyn Read>,
+    parser: P,
+    pending: VecDeque<ActionResult>,
+    done: bool,
+}
+
+impl<P: StreamParser> SseStreamIter<P> {
+    fn new(reader: Box<dyn Read>, parser: P) -> Self {
+        Self {
+            reader,
+            parser,
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    fn push_events(&mut self, events: Vec<ProtocolEvent>) {
+        for event in events {
+            self.pending.push_back(match event {
+                ProtocolEvent::Action(action) => Ok(action),
+                ProtocolEvent::Error(message) => Err(ProviderError::Protocol(message)),
+            });
+        }
+    }
+}
+
+impl<P: StreamParser> Iterator for SseStreamIter<P> {
+    type Item = ActionResult;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(item);
+            }
+            if self.done {
+                return None;
+            }
+            let mut buf = [0u8; 2048];
+            match self.reader.read(&mut buf) {
+                Ok(0) => {
+                    self.done = true;
+                    let events = self.parser.finish();
+                    self.push_events(events);
+                }
+                Ok(n) => {
+                    let events = self.parser.feed(&buf[..n]);
+                    self.push_events(events);
+                }
+                Err(err) => {
+                    self.done = true;
+                    self.pending.push_back(Err(ProviderError::Http(format!(
+                        "stream read failed: {err}"
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+fn read_json_or_sse_body<P: StreamParser>(
+    bytes: &[u8],
+    mut parser: P,
+    json_parse: fn(&[u8]) -> Vec<ProtocolEvent>,
+) -> Vec<ActionResult> {
+    let looks_sse = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(5)
+        .collect::<Vec<_>>()
+        .starts_with(b"data:");
+    let events = if looks_sse {
+        let mut events = parser.feed(bytes);
+        events.extend(parser.finish());
+        events
+    } else {
+        json_parse(bytes)
+    };
+    events_into_results(events)
+}
+
+/// OpenAI-compatible `/chat/completions` provider.
+pub struct OpenAiCompatProvider {
+    base_url: String,
+    api_key_env: String,
+    model: String,
+    client: reqwest::blocking::Client,
+}
+
+impl OpenAiCompatProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key_env: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key_env: api_key_env.into(),
+            model: model.into(),
+            client: http_client(),
+        }
+    }
+
+    pub fn request_body(&self, request: &TurnRequest) -> Value {
+        json!({
+            "model": self.model,
+            "stream": true,
+            "max_tokens": request.max_tokens,
+            "messages": openai_messages(request),
+            "tools": [protocol::openai_tool()],
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+impl LlmProvider for OpenAiCompatProvider {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &TurnRequest,
+    ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
+        let body = self.request_body(request);
+        let mut builder = self
+            .client
+            .post(chat_endpoint(&self.base_url))
+            .header("content-type", "application/json")
+            .json(&body);
+        if let Some(key) = api_key(&self.api_key_env)? {
+            builder = builder.bearer_auth(key);
+        }
+        let response = builder
+            .send()
+            .map_err(|err| ProviderError::Http(format!("request failed: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let text = response.text().unwrap_or_default();
+            return Err(ProviderError::Status {
+                status: code,
+                body: snippet(&text, 400),
+            });
+        }
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+        if is_sse {
+            return Ok(Box::new(SseStreamIter::new(
+                Box::new(response),
+                OpenAiSseParser::new(),
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .map_err(|err| ProviderError::Http(format!("reading response failed: {err}")))?;
+        let results = read_json_or_sse_body(
+            &bytes,
+            OpenAiSseParser::new(),
+            protocol::parse_openai_response,
+        );
+        Ok(Box::new(results.into_iter()))
+    }
+}
+
+/// Anthropic `/messages` provider.
+pub struct AnthropicProvider {
+    base_url: String,
+    api_key_env: String,
+    model: String,
+    client: reqwest::blocking::Client,
+}
+
+impl AnthropicProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key_env: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key_env: api_key_env.into(),
+            model: model.into(),
+            client: http_client(),
+        }
+    }
+
+    pub fn request_body(&self, request: &TurnRequest) -> Value {
+        json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens,
+            "stream": true,
+            "system": request.system,
+            "messages": anthropic_messages(request),
+            "tools": [protocol::anthropic_tool()],
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &TurnRequest,
+    ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
+        let body = self.request_body(request);
+        let mut builder = self
+            .client
+            .post(messages_endpoint(&self.base_url))
+            .header("content-type", "application/json")
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = api_key(&self.api_key_env)? {
+            builder = builder.header("x-api-key", key);
+        }
+        let response = builder
+            .send()
+            .map_err(|err| ProviderError::Http(format!("request failed: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let text = response.text().unwrap_or_default();
+            return Err(ProviderError::Status {
+                status: code,
+                body: snippet(&text, 400),
+            });
+        }
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+        if is_sse {
+            return Ok(Box::new(SseStreamIter::new(
+                Box::new(response),
+                AnthropicSseParser::new(),
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .map_err(|err| ProviderError::Http(format!("reading response failed: {err}")))?;
+        let results = read_json_or_sse_body(
+            &bytes,
+            AnthropicSseParser::new(),
+            protocol::parse_anthropic_response,
+        );
+        Ok(Box::new(results.into_iter()))
+    }
+}
+
+/// `claude` or `codex` CLI subprocess provider.
+pub struct CliProvider {
+    tool: CliTool,
+    model: Option<String>,
+}
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl CliProvider {
+    pub fn new(tool: CliTool, model: Option<String>) -> Self {
+        Self { tool, model }
+    }
+
+    pub fn tool(&self) -> CliTool {
+        self.tool
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    fn prompt(&self, request: &TurnRequest, images: &[PathBuf]) -> String {
+        let mut prompt = String::new();
+        prompt.push_str(request.system.trim_end());
+        prompt.push_str("\n\nConversation:\n");
+        for turn in &request.history {
+            let who = match turn.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+            };
+            prompt.push_str(&format!("{who}: {}\n", turn.text));
+        }
+        prompt.push('\n');
+        prompt.push_str(&observation_text(request));
+        if !images.is_empty() {
+            prompt.push_str("\nScreenshot files on disk:\n");
+            for (i, path) in images.iter().enumerate() {
+                prompt.push_str(&format!("  {}: {}\n", i + 1, path.display()));
+            }
+        }
+        prompt.push_str(
+            "\nRespond with ONLY one JSON object of the form {\"actions\":[...]} matching the emit_actions schema. \
+             Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done. \
+             End the task with a done action. No prose, no markdown fences.\n",
+        );
+        prompt.push_str("Action schema:\n");
+        prompt.push_str(&protocol::actions_schema().to_string());
+        prompt.push('\n');
+        prompt
+    }
+}
+
+impl LlmProvider for CliProvider {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &TurnRequest,
+    ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
+        let temp = tempfile::tempdir()
+            .map_err(|err| ProviderError::Cli(format!("cannot create temp dir: {err}")))?;
+        let mut images = Vec::new();
+        if !request.clean_jpeg.is_empty() {
+            let path = temp.path().join("clean.jpg");
+            write_private(&path, &request.clean_jpeg)?;
+            images.push(path);
+        }
+        if let Some(annotated) = &request.annotated_jpeg
+            && !annotated.is_empty()
+        {
+            let path = temp.path().join("annotated.jpg");
+            write_private(&path, annotated)?;
+            images.push(path);
+        }
+        let prompt = self.prompt(request, &images);
+        let stdout = match self.tool {
+            CliTool::Claude => {
+                let mut command = Command::new("claude");
+                command.arg("--print").arg("--output-format").arg("json");
+                if let Some(model) = &self.model {
+                    command.arg("--model").arg(model);
+                }
+                run_cli_command(command, Some(&prompt), CLI_TIMEOUT)?
+            }
+            CliTool::Codex => {
+                let mut command = Command::new("codex");
+                command.arg("exec");
+                if let Some(model) = &self.model {
+                    command.arg("--model").arg(model);
+                }
+                command.arg("--skip-git-repo-check");
+                command.arg(&prompt);
+                if let Ok(cwd) = std::env::current_dir() {
+                    command.current_dir(cwd);
+                }
+                run_cli_command(command, None, CLI_TIMEOUT)?
+            }
+        };
+        let text = unwrap_cli_output(&stdout);
+        if text.trim().is_empty() {
+            return Err(ProviderError::Cli(format!(
+                "{} produced no output",
+                self.tool.program()
+            )));
+        }
+        let events = protocol::parse_actions_text(&text);
+        let results = events_into_results(events);
+        Ok(Box::new(results.into_iter()))
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ProviderError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|err| ProviderError::Cli(format!("cannot write {}: {err}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|err| ProviderError::Cli(format!("cannot write {}: {err}", path.display())))?;
+    Ok(())
+}
+
+fn unwrap_cli_output(stdout: &str) -> String {
+    let trimmed = stdout.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "text", "content"] {
+            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                return text.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn run_cli_command(
+    mut command: Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<String, ProviderError> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| ProviderError::Cli(format!("cannot run {name}: {err}")))?;
+    if let Some(data) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            let data = data.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            });
+        }
+    } else {
+        drop(child.stdin.take());
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProviderError::Cli(format!(
+                        "{name} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                return Err(ProviderError::Cli(format!("waiting for {name}: {err}")));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let detail = if stderr_text.trim().is_empty() {
+            stdout_text
+        } else {
+            stderr_text.into_owned()
+        };
+        return Err(ProviderError::Cli(format!(
+            "{name} failed ({status}): {}",
+            snippet(&detail, 400)
+        )));
+    }
+    Ok(stdout_text)
+}
+
+type TurnHook = Rc<RefCell<Box<dyn FnMut(usize, &TurnRequest)>>>;
+
+#[derive(Default)]
+struct FakeState {
+    turns: VecDeque<Vec<ActionResult>>,
+    requests: Vec<TurnRequest>,
+    hook: Option<TurnHook>,
+}
+
+/// Deterministic queued-turn provider that records every request it receives.
+#[derive(Clone, Default)]
+pub struct ScriptedFakeProvider {
+    state: Rc<RefCell<FakeState>>,
+}
+
+impl ScriptedFakeProvider {
+    pub fn new(turns: impl IntoIterator<Item = Vec<AgentAction>>) -> Self {
+        let provider = Self::default();
+        for turn in turns {
+            provider.push_turn(turn);
+        }
+        provider
+    }
+
+    pub fn push_turn(&self, actions: Vec<AgentAction>) {
+        self.state
+            .borrow_mut()
+            .turns
+            .push_back(actions.into_iter().map(Ok).collect());
+    }
+
+    pub fn push_raw_turn(&self, items: Vec<ActionResult>) {
+        self.state.borrow_mut().turns.push_back(items);
+    }
+
+    /// Called with `(request_index, request)` before the turn's queued actions
+    /// are yielded, so tests can change the fake screen between observe and act.
+    pub fn set_hook(&self, hook: impl FnMut(usize, &TurnRequest) + 'static) {
+        self.state.borrow_mut().hook = Some(Rc::new(RefCell::new(Box::new(hook))));
+    }
+
+    pub fn requests(&self) -> Vec<TurnRequest> {
+        self.state.borrow().requests.clone()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.state.borrow().requests.len()
+    }
+
+    pub fn last_request(&self) -> Option<TurnRequest> {
+        self.state.borrow().requests.last().cloned()
+    }
+
+    pub fn remaining_turns(&self) -> usize {
+        self.state.borrow().turns.len()
+    }
+}
+
+impl LlmProvider for ScriptedFakeProvider {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &TurnRequest,
+    ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
+        let (index, hook) = {
+            let mut state = self.state.borrow_mut();
+            state.requests.push(request.clone());
+            (state.requests.len() - 1, state.hook.clone())
+        };
+        if let Some(hook) = hook {
+            let mut borrow = hook.borrow_mut();
+            (*borrow)(index, request);
+        }
+        let items = {
+            let mut state = self.state.borrow_mut();
+            state.turns.pop_front().unwrap_or_else(|| {
+                vec![Err(ProviderError::Protocol(
+                    "scripted fake provider has no more turns".into(),
+                ))]
+            })
+        };
+        Ok(Box::new(items.into_iter()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProviderConfig;
+
+    fn request() -> TurnRequest {
+        TurnRequest {
+            system: "You are Kite.".into(),
+            history: vec![HistoryTurn::user("click save")],
+            ax_summary: "window \"Settings\"".into(),
+            dirty: Some(PixelRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+            }),
+            clean_jpeg: vec![1, 2, 3],
+            annotated_jpeg: Some(vec![4, 5, 6]),
+            stroke_meta: vec![StrokeMeta {
+                index: 0,
+                bbox: [0.1, 0.2, 0.3, 0.4],
+                points: 2,
+                t0: 10,
+                t1: 20,
+            }],
+            max_tokens: 512,
+        }
+    }
+
+    #[test]
+    fn openai_request_body_has_system_history_tool_and_both_images() {
+        let provider = OpenAiCompatProvider::new("http://localhost:9/v1/", "", "test-model");
+        let body = provider.request_body(&request());
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["tools"][0]["function"]["name"], TOOL_NAME);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "click save");
+        let parts = messages[2]["content"].as_array().unwrap();
+        let text = parts[0]["text"].as_str().unwrap();
+        assert!(text.contains("Settings"), "{text}");
+        assert!(text.contains("Dirty rect"), "{text}");
+        assert!(text.contains("#1"), "{text}");
+        assert!(text.contains("0.1000"), "{text}");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert_eq!(parts[2]["type"], "image_url");
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn text_only_openai_body_uses_string_content() {
+        let provider = OpenAiCompatProvider::new("http://localhost:9/v1", "", "m");
+        let mut req = request();
+        req.clean_jpeg.clear();
+        req.annotated_jpeg = None;
+        req.stroke_meta.clear();
+        let body = provider.request_body(&req);
+        let content = &body["messages"][2]["content"];
+        assert!(content.is_string(), "{content}");
+        assert!(content.as_str().unwrap().contains("No screenshot"));
+    }
+
+    #[test]
+    fn anthropic_body_merges_observation_into_trailing_user_turn() {
+        let provider = AnthropicProvider::new("http://localhost:9/v1", "", "claude-test");
+        let body = provider.request_body(&request());
+        assert_eq!(body["system"], "You are Kite.");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["name"], TOOL_NAME);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "history user turn is merged with observation"
+        );
+        let content = messages[0]["content"].as_array().unwrap();
+        assert!(content[0]["text"].as_str().unwrap().contains("click save"));
+        assert!(
+            content
+                .iter()
+                .any(|b| b["text"].as_str().is_some_and(|t| t.contains("Settings")))
+        );
+        let images: Vec<_> = content.iter().filter(|b| b["type"] == "image").collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(images[0]["source"]["type"], "base64");
+    }
+
+    #[test]
+    fn provider_from_config_builds_each_variant() {
+        let _ = provider_from_config(&ProviderConfig::default());
+        let _ = provider_from_config(&ProviderConfig::Anthropic {
+            base_url: "https://api.anthropic.com/v1".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            model: "m".into(),
+        });
+        let cli = provider_from_config(&ProviderConfig::Cli {
+            tool: CliTool::Codex,
+            model: Some("gpt".into()),
+        });
+        let _ = cli;
+    }
+
+    #[test]
+    fn fake_provider_records_requests_and_runs_hook() {
+        let fake = ScriptedFakeProvider::new(vec![vec![AgentAction::Wait { ms: 1 }]]);
+        let seen = Rc::new(RefCell::new(0usize));
+        let seen_clone = seen.clone();
+        fake.set_hook(move |_index, req| {
+            assert!(req.system.contains("Kite"));
+            *seen_clone.borrow_mut() += 1;
+        });
+        let req = request();
+        let items: Vec<_> = fake.stream_turn(&req).unwrap().collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_ok());
+        assert_eq!(*seen.borrow(), 1);
+        assert_eq!(fake.request_count(), 1);
+        assert_eq!(
+            fake.last_request().unwrap().ax_summary,
+            "window \"Settings\""
+        );
+        let exhausted: Vec<_> = fake.stream_turn(&req).unwrap().collect();
+        assert!(matches!(exhausted[0], Err(ProviderError::Protocol(_))));
+    }
+
+    #[test]
+    fn unwraps_claude_json_envelope() {
+        let envelope = json!({"type": "result", "result": "{\"actions\":[]}"}).to_string();
+        assert_eq!(unwrap_cli_output(&envelope), "{\"actions\":[]}");
+        assert_eq!(unwrap_cli_output("plain text"), "plain text");
+    }
+}
