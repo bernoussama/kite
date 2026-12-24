@@ -25,6 +25,7 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: `AxTree::new` redacts password/secret nodes and descendants at construction; password text is never requested from AT-SPI; sensitive bounds are blacked out in the captured frame before tile hashing.
 - **Why**: Structurally prevents secrets from entering model-visible snapshots or tile hashes instead of filtering them at use sites.
 - **Rejected alternatives**: Filtering sensitive fields when formatting prompts or plans.
+- **Known limit & open owner choice**: Because `Session::observe` queries AT-SPI for the focused window only while capturing the full display, blackout covers only AT-SPI-reported password fields in the focused window; secrets in other windows, apps without AT-SPI, or plain text (terminals, `.env` files, editors) stay in the JPEG sent to the provider. Default unconfigured `BrainConfig` uses local loopback `openai_compat` (`http://127.0.0.1:11434/v1`, `qwen2.5:7b`, empty `api_key_env`) and local `hex_cli` STT. Simplest fix (pillar change, awaiting owner decision): black out everything outside `window.bounds` inside `ScreenSnapshot::new` before the frame leaves `Session::observe`, with opt-in when full-display context is needed.
 
 ### 2026-12-24: Native wlr/Wayland backends first, portals probed only
 

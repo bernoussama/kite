@@ -1,6 +1,6 @@
 # Architecture
 
-Kite is a Rust workspace for a desktop voice, text and ink agent. Five crates exist today:
+Kite is a Rust workspace for a desktop voice, text and ink agent. Four crates exist today:
 `kite-core` (OS-neutral model, ScreenGraph and safety gate), `kite-platform` (OS backends
 behind core traits), `kite-brain` (streaming LLM providers, protocol parser, memory, vision
 compositor, audio/STT and the safety-gated agent loop) and `kite`, the CLI on top. `core`,
@@ -91,10 +91,19 @@ flowchart LR
 - **Session is the only action path.** The brain never calls a backend directly; every
   `AgentAction` goes through `Session::step`/`confirm`, and `run` never bypasses the gate for
   convenience or for fake/mock providers.
-- **Secret handling is structural.** `AxTree::new` only constructor; redacts password
-  roles/attributes and descendants; password text is never requested from AT-SPI. Sensitive
-  bounds are blacked out in the frame *before* tile hashing and both composed JPEGs derive from
-  that redacted frame. Prompts also instruct the model never to reveal secrets.
+- **Secret handling is structural, within the focused window's AT-SPI view.** `AxTree::new`
+  is the only constructor; it redacts password roles/attributes and descendants, password text
+  is never requested from AT-SPI, and reported sensitive bounds are blacked out in the frame
+  *before* tile hashing and JPEG composition. **Limit:** `Session::observe` queries AT-SPI
+  for the **focused window only**, while capturing the **entire display**; secrets in other
+  windows on that display, in apps without AT-SPI, or as ordinary text (terminals, `.env`
+  files, editors) remain in the JPEG sent to the configured provider.
+- **Default provider & open redaction choice.** Unconfigured `BrainConfig::default()` uses
+  `openai_compat` on local loopback `http://127.0.0.1:11434/v1` (`qwen2.5:7b`, empty
+  `api_key_env`) and local `hex_cli` STT; screen content only leaves the machine once a remote
+  or CLI provider is configured. **Open pillar decision for owner:** black out everything
+  outside `window.bounds` inside `ScreenSnapshot::new` before leaving `Session::observe` (with
+  opt-in for full-display tasks), vs keeping full-display capture as-is.
 - **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash
   under a target point must match between `seen` and `now`. After a stale refusal the runner
   aborts the rest of the batch and feeds staleness back before re-observing.
