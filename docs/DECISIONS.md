@@ -159,9 +159,10 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 
 ### 2026-12-24: A click may land on something that moves
 
-- **Choice**: Changed pixels under a target are accepted if they were moving on their own when the model looked and still are, and the same element is there. Each look takes a second picture for this.
+- **Choice**: Changed pixels under a target are accepted if they were moving on their own when the model looked and still are, and the same element is there. The target's own 32-pixel tile has to move, not one beside it. Each look takes a second picture for this.
 - **Why**: Every click on a playing video was refused as stale, at 6 to 10 seconds each. Requiring movement at both ends keeps refusing a page that was still loading.
-- **Rejected alternatives**: Dropping the pixel check without an accessibility tree; a tolerance for small changes, which a video exceeds.
+- **Cost**: In an app that shows no controls, a click on a video is still refused, and so is one on a part of a video that stands still for a moment.
+- **Rejected alternatives**: Accepting it without an element to compare, or when only a neighbouring tile moves: both let a click through onto a popup that had just covered the target; a tolerance for small changes, which a video exceeds.
 
 ### 2026-12-24: Accessibility is on only while Kite runs
 

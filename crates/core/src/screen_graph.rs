@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const TILE: u32 = 32;
-/// How many tiles away something that moves still counts as beside a point.
-const NEAR: u32 = 2;
 pub const REDACTED: &str = "[redacted]";
 
 /// One display's pixels, tightly packed RGB8.
@@ -144,12 +142,9 @@ impl TileGrid {
         })
     }
 
-    fn tile_at(&self, x: u32, y: u32) -> Option<&Tile> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        self.tiles
-            .get((y / TILE * self.width.div_ceil(TILE) + x / TILE) as usize)
+    fn index_at(&self, x: u32, y: u32) -> Option<usize> {
+        (x < self.width && y < self.height)
+            .then(|| (y / TILE * self.width.div_ceil(TILE) + x / TILE) as usize)
     }
 }
 
@@ -384,18 +379,6 @@ impl ScreenSnapshot {
         self.moving.contains(&true)
     }
 
-    /// Does anything move on its own at this pixel or just beside it? Parts of a video stand
-    /// still for a moment.
-    fn moves_near(&self, x: u32, y: u32) -> bool {
-        let near = |at: u32| (at / TILE).saturating_sub(NEAR)..=at / TILE + NEAR;
-        let cols = self.tiles.width.div_ceil(TILE);
-        near(y).any(|row| {
-            near(x)
-                .filter(|col| *col < cols)
-                .any(|col| self.moving.get((row * cols + col) as usize) == Some(&true))
-        })
-    }
-
     pub fn frame(&self) -> &Frame {
         &self.frame
     }
@@ -420,6 +403,7 @@ impl ScreenSnapshot {
 
     /// Are the pixels under `p` the ones this snapshot saw? Where they were moving on their own
     /// and still are, as in a video, they need not be, as long as the same element is there.
+    /// Without an element nothing says that it is still the same thing.
     pub fn check_point(&self, now: &Self, p: GlobalPt) -> Result<(), Stale> {
         if self.display.name != now.display.name || self.display.rect != now.display.rect {
             return Err(Stale::Display);
@@ -430,12 +414,12 @@ impl ScreenSnapshot {
             }
             let at = GlobalRect::new(p.x, p.y, 0.0, 0.0);
             let px = s.frame.pixels(&at, &s.display.rect);
-            Some((*s.tiles.tile_at(px.x, px.y)?, s.moves_near(px.x, px.y)))
+            let i = s.tiles.index_at(px.x, px.y)?;
+            Some((*s.tiles.tiles.get(i)?, s.moving.get(i) == Some(&true)))
         };
         match (look(self), look(now)) {
             (Some((a, _)), Some((b, _))) if a == b => Ok(()),
             (Some((_, true)), Some((_, true))) => match (self.tree.at(p), now.tree.at(p)) {
-                (None, None) => Ok(()),
                 (Some(a), Some(b)) if a.id == b.id => self.check_node(now, &a.id),
                 _ => Err(Stale::Tile),
             },
@@ -507,8 +491,8 @@ mod tests {
                 h: 32
             })
         );
-        assert_eq!(grid.tile_at(98, 40).unwrap().revision, 2);
-        assert_eq!(grid.tile_at(0, 0).unwrap().revision, 1);
+        assert_eq!(grid.tiles[grid.index_at(98, 40).unwrap()].revision, 2);
+        assert_eq!(grid.tiles[grid.index_at(0, 0).unwrap()].revision, 1);
     }
 
     fn node(id: &str, parent: Option<&str>, role: &str, name: &str, value: Option<&str>) -> AxNode {

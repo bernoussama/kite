@@ -81,6 +81,10 @@ pub struct HudState {
     pub heard: Heard,
     /// From Run until the application reports the end with [`UiState::end_run`].
     pub running: bool,
+    /// The user ended the run, which is still winding down.
+    stopped: bool,
+    /// The last thing said hands-free during the run, for when it is over.
+    next: Option<Speech>,
     pub status: LogEntry,
     pub log_open: bool,
     pub log: VecDeque<LogEntry>,
@@ -98,6 +102,8 @@ impl Default for HudState {
             hands_free: false,
             heard: Heard::default(),
             running: false,
+            stopped: false,
+            next: None,
             status: LogEntry {
                 tone: Tone::Normal,
                 text: String::new(),
@@ -137,8 +143,6 @@ pub struct UiState {
     /// Global keys that stop the agent right now, the easiest last. The countdown names one,
     /// so a key that does not work must not be in here.
     pub stop_keys: Vec<String>,
-    /// The last thing said hands-free during the run, for when it is over.
-    next: Option<Speech>,
     countdowns: u64,
 }
 
@@ -242,7 +246,6 @@ impl UiState {
             models: BTreeMap::new(),
             capturing: false,
             stop_keys: Vec::new(),
-            next: None,
             countdowns: 0,
         }
     }
@@ -376,10 +379,10 @@ impl UiState {
     /// Stop the run, or the countdown it is waiting on. A Cancel that arrives just after its
     /// countdown ended still stops the run; without a run there is nothing to stop.
     fn stop(&mut self) -> Option<UserIntent> {
-        self.next = None;
         if !self.hud.running {
             return None;
         }
+        self.hud.stopped();
         self.set_status(Tone::Normal, "Stopping");
         Some(match self.hud.countdown.take() {
             Some(_) => UserIntent::CancelCountdown,
@@ -429,7 +432,9 @@ impl UiState {
             return None;
         }
         if self.hud.running {
-            self.next = Some(speech);
+            if !self.hud.stopped {
+                self.hud.next = Some(speech);
+            }
             return None;
         }
         Some(self.start_run(words, speech.ms))
@@ -482,6 +487,7 @@ impl UiState {
         self.scene.cursor = None;
         self.hud.pen_active = false;
         self.hud.running = true;
+        self.hud.stopped = false;
         self.set_status(Tone::Normal, "Starting");
         UserIntent::Run {
             request,
@@ -524,7 +530,7 @@ impl UiState {
                 self.set_status(Tone::Normal, "Counting down");
             }
             RunEvent::Refused(Refusal::Stopped(channel)) => {
-                self.next = None;
+                self.hud.stopped();
                 let text = format!("Stopped by {channel}");
                 self.log(Tone::Normal, text.clone());
                 self.set_status(Tone::Normal, text);
@@ -553,7 +559,7 @@ impl UiState {
         self.hud.running = false;
         self.hud.countdown = None;
         self.scene.cursor = None;
-        let Speech { words, ms } = self.next.take()?;
+        let Speech { words, ms } = self.hud.next.take()?;
         Some(self.start_run(words.trim().to_owned(), ms))
     }
 
@@ -590,6 +596,15 @@ impl HudState {
     fn set_hands_free(&mut self, on: bool) {
         self.hands_free = on;
         self.voice = if on { Voice::Listening } else { Voice::Off };
+        if !on {
+            self.next = None;
+        }
+    }
+
+    /// Nothing said before or after a stop follows this run.
+    fn stopped(&mut self) {
+        self.stopped = true;
+        self.next = None;
     }
 
     fn add_words(&mut self, words: &str) {
@@ -1080,6 +1095,42 @@ mod tests {
             ui.update(UiMsg::HoldVoice(true)),
             Some(UserIntent::Voice(true))
         );
+    }
+
+    #[test]
+    fn nothing_said_follows_a_run_after_a_stop_or_with_the_microphone_off() {
+        let mut draft = ui().settings;
+        draft.hands_free = true;
+        let running = || {
+            let mut ui = UiState::new(draft.clone());
+            assert!(ui.update(UiMsg::Heard(Ok(speech("first")))).is_some());
+            ui.update(UiMsg::Heard(Ok(speech("queued"))));
+            ui
+        };
+        assert!(running().end_run().is_some());
+
+        // The model fails while the run winds down, so the gate never reports the stop.
+        let mut ui = running();
+        ui.update(UiMsg::Stop);
+        ui.update(UiMsg::Heard(Ok(speech("late words"))));
+        ui.apply_run_event(&RunEvent::Error("provider failed".into()));
+        assert_eq!(ui.end_run(), None);
+        assert!(ui.update(UiMsg::Heard(Ok(speech("again")))).is_some());
+        ui.update(UiMsg::Heard(Ok(speech("and then"))));
+        assert!(ui.end_run().is_some(), "a stop is for one run");
+
+        let mut off = draft.clone();
+        off.hands_free = false;
+        for msg in [
+            UiMsg::ToggleVoice,
+            UiMsg::SaveSettings(Box::new(off)),
+            UiMsg::VoiceFailed("No microphone".into()),
+        ] {
+            let mut ui = running();
+            ui.update(msg.clone());
+            assert!(!ui.hud.hands_free);
+            assert_eq!(ui.end_run(), None, "{msg:?}");
+        }
     }
 
     #[test]

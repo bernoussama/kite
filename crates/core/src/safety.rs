@@ -479,7 +479,7 @@ mod tests {
     use super::*;
     use crate::action::MouseButton;
     use crate::fakes::{self, APP};
-    use crate::screen_graph::{AxTree, PixelRect, TileGrid};
+    use crate::screen_graph::{AxTree, Frame, PixelRect, TILE, TileGrid};
 
     struct World {
         seen: ScreenSnapshot,
@@ -895,17 +895,41 @@ mod tests {
         video.now.note_movement(later);
         let on_video = SafetyGate::drive().evaluate(&click(fakes::SAVE), &video.ctx());
         assert!(matches!(on_video, Verdict::Allow(_)), "{on_video:?}");
-        video.edit(|n| {
-            if n.id == fakes::SAVE {
-                n.name = "Skip ad".into();
-            }
-        });
         let by_point = AgentAction::Click {
             target: Target::Global(save),
             button: MouseButton::Left,
             count: 1,
         };
+        // Without controls, nothing tells a video from something new in its place.
+        let mut bare = World::new();
+        (bare.seen, bare.now) = (video.seen.clone(), video.now.clone());
+        (bare.seen.tree, bare.now.tree) = Default::default();
+        assert_eq!(stale(&bare, &by_point), Stale::Tile);
+        video.edit(|n| {
+            if n.id == fakes::SAVE {
+                n.name = "Skip ad".into();
+            }
+        });
         assert_eq!(stale(&video, &by_point), Stale::Node(fakes::SAVE.into()));
+
+        // A still popup beside a video, while the tree has not caught up with it.
+        let beside = |frame: &Frame, shade| {
+            let mut frame = frame.clone();
+            let dot = PixelRect {
+                x: x - TILE,
+                y,
+                w: 1,
+                h: 1,
+            };
+            frame.fill(dot, [shade; 3]);
+            frame
+        };
+        let mut popup = World::new();
+        (popup.seen, popup.now) = (repainted.seen.clone(), repainted.now.clone());
+        popup.seen.note_movement(beside(popup.seen.frame(), 7));
+        popup.now.note_movement(beside(popup.now.frame(), 8));
+        assert!(popup.seen.moves() && popup.now.moves());
+        assert_eq!(stale(&popup, &click(fakes::SAVE)), Stale::Tile);
         let elsewhere = SafetyGate::drive().evaluate(&click(fakes::EMAIL), &repainted.ctx());
         assert!(matches!(elsewhere, Verdict::Allow(_)), "{elsewhere:?}");
     }
