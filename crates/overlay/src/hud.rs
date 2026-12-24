@@ -634,7 +634,7 @@ mod tests {
     fn a_reply_beside_the_orb_stays_long_enough_to_read_and_can_be_dismissed() {
         let (hub, _intents, mut rt) = hud();
         hub.dispatch(UiMsg::SetForm(HudForm::Orb));
-        let mut finish = |rt: &mut Runtime<HudView>, words: &str| {
+        let finish = |rt: &mut Runtime<HudView>, words: &str| {
             hub.change(|ui| {
                 ui.apply_run_event(&RunEvent::Done(words.into()));
                 assert_eq!(ui.end_run(), None);
