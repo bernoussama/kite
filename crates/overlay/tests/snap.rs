@@ -1,0 +1,65 @@
+//! Every scene renders offscreen, with no display server, to a real picture and tree.
+
+use kite_overlay::scenes::SCENES;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn snap(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kite-overlay-snap"))
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .output()
+        .expect("the snapshot binary runs")
+}
+
+fn check(scene: &str, dir: &Path) {
+    let expected: &[&str] = match scene {
+        "hud-bar" => &[
+            "Now turn on two-factor sign-in",
+            "Type 14 characters",
+            "1 mark",
+        ],
+        "hud-orb" => &["Open Kite"],
+        "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
+        "countdown" => &["Running in 5", "Cancel (Esc)", "Run Now"],
+        "settings" => &["Base URL", "Transcription", "Screenshot width"],
+        other => panic!("no expectations for {other}"),
+    };
+    let png = dir.join(format!("{scene}.png"));
+    let tree = dir.join(format!("{scene}.json"));
+    let (png_arg, tree_arg) = (png.to_str().unwrap(), tree.to_str().unwrap());
+    let out = snap(&["--scene", scene, "--snap", png_arg, "--tree", tree_arg]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{scene}: {stderr}");
+
+    let picture = std::fs::read(&png).unwrap();
+    assert!(picture.starts_with(b"\x89PNG"), "{scene}");
+    let tree = std::fs::read_to_string(&tree).unwrap();
+    for text in expected {
+        assert!(tree.contains(text), "{scene} should show {text:?}");
+    }
+}
+
+#[test]
+fn every_scene_renders_without_a_display_server() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::thread::scope(|s| {
+        for scene in SCENES {
+            s.spawn(move || check(scene, dir));
+        }
+    });
+}
+
+#[test]
+fn it_refuses_anything_that_could_open_a_window() {
+    for args in [
+        &[][..],
+        &["--scene", "hud-bar"],
+        &["--scene", "hud-bar", "--snap"],
+        &["--scene", "hud-bar", "--window-script", "x"],
+        &["--scene", "hud-bar", "--snap", "x.png", "--realtime"],
+    ] {
+        assert!(!snap(args).status.success(), "{args:?}");
+    }
+}
