@@ -7,7 +7,7 @@ use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
 use crate::state::{HudForm, StrokeDraft, UiMsg, UiState};
 use crate::theme;
-use kite_brain::config::{BrainConfig, CliTool, Microphone};
+use kite_brain::config::{BrainConfig, CliTool, Microphone, Thinking};
 use kite_brain::runner::RunEvent;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
@@ -95,6 +95,7 @@ fn opencode(ui: &mut UiState) {
     let tool = CliTool::OpenCode;
     ui.settings.set_provider(ProviderKind::Cli(tool));
     ui.settings.set(Field::Model, "luna");
+    ui.settings.thinking = Some(Thinking::Low);
     let models = [
         "openai",
         "openai-fast",

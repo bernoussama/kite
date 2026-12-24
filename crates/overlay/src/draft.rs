@@ -1,6 +1,6 @@
 //! An editable copy of [`BrainConfig`]: every field as the text the user is typing.
 
-use kite_brain::config::{BrainConfig, CliTool, Microphone, ProviderConfig, SttConfig};
+use kite_brain::config::{BrainConfig, CliTool, Microphone, ProviderConfig, SttConfig, Thinking};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +90,8 @@ impl Field {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsDraft {
+    /// None leaves it to the model.
+    pub thinking: Option<Thinking>,
     /// None follows the desktop's default input.
     pub microphone: Option<Microphone>,
     /// The configuration being edited; settings the form does not show come from here.
@@ -102,6 +104,7 @@ pub struct SettingsDraft {
 impl SettingsDraft {
     pub fn new(config: &BrainConfig) -> Self {
         let mut draft = Self {
+            thinking: config.thinking,
             microphone: config.microphone.clone(),
             base: config.clone(),
             provider: ProviderKind::of(&config.provider),
@@ -218,6 +221,14 @@ impl SettingsDraft {
             Field::Model if value.is_empty() && self.provider.has_endpoint() => {
                 Some("Enter a model name")
             }
+            // OpenCode takes the level as part of the model's name.
+            Field::Model
+                if value.is_empty()
+                    && self.thinking.is_some()
+                    && self.provider == ProviderKind::Cli(CliTool::OpenCode) =>
+            {
+                Some("Choose a model to set its thinking")
+            }
             Field::SttModel if value.is_empty() => Some("Enter a model name"),
             Field::BaseUrl | Field::SttBaseUrl if !is_http_url(value) => {
                 Some("Enter a URL starting with http:// or https://")
@@ -272,6 +283,7 @@ impl SettingsDraft {
         };
         Ok(BrainConfig {
             provider,
+            thinking: self.thinking,
             stt,
             microphone: self.microphone.clone(),
             max_turns: number(Field::MaxTurns)? as usize,
@@ -309,7 +321,7 @@ mod tests {
     #[test]
     fn every_provider_and_stt_choice_round_trips_and_keeps_hidden_settings() {
         for toml in [
-            "max_tokens = 77\nheadless_deny_confirm = false",
+            "thinking = \"xhigh\"\nmax_tokens = 77\nheadless_deny_confirm = false",
             "max_tokens = 77\n[provider]\ntype = \"anthropic\"\nmodel = \"m\"\n[stt]\ntype = \"disabled\"",
             "[microphone]\nid = \"pulseaudio:usb\"\nname = \"Desk\"",
             "max_tokens = 77\n[provider]\ntype = \"cli\"\ntool = \"opencode\"\nmodel = \"zai/glm-5.4\"\n[stt]\ntype = \"openai_compat\"",
@@ -331,6 +343,17 @@ mod tests {
 
         draft.set_provider(ProviderKind::OpenAiCompat);
         assert_eq!(draft.to_config().unwrap(), saved);
+    }
+
+    #[test]
+    fn opencode_needs_a_model_to_set_its_thinking() {
+        let mut draft = SettingsDraft::new(&BrainConfig::default());
+        draft.set_provider(ProviderKind::Cli(CliTool::OpenCode));
+        assert!(draft.is_valid());
+        draft.thinking = Some(Thinking::Low);
+        assert!(draft.problem(Field::Model).is_some());
+        draft.set(Field::Model, "zai/glm-5.4");
+        assert!(draft.is_valid());
     }
 
     #[test]

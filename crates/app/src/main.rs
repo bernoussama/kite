@@ -4,7 +4,7 @@ mod voice;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kite_brain::audio::OpenAiCompatStt;
-use kite_brain::config::{BrainConfig, CliTool, ProviderConfig, SttConfig};
+use kite_brain::config::{BrainConfig, CliTool, ProviderConfig, SttConfig, Thinking};
 use kite_brain::provider::{LlmProvider, ScriptedFakeProvider, provider_from_config};
 use kite_brain::runner::{AgentRequest, AgentRunner, RunEvent, RunOutcome};
 use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
@@ -119,6 +119,9 @@ enum Command {
         /// Override the model name
         #[arg(long)]
         model: Option<String>,
+        /// How much the model thinks: low, medium, high, xhigh or max
+        #[arg(long)]
+        thinking: Option<Thinking>,
         /// Override the provider base URL
         #[arg(long)]
         base_url: Option<String>,
@@ -158,6 +161,7 @@ fn main() -> ExitCode {
             bundle,
             provider,
             model,
+            thinking,
             base_url,
             api_key_env,
             pid,
@@ -172,6 +176,7 @@ fn main() -> ExitCode {
             bundle,
             provider,
             model,
+            thinking,
             base_url,
             api_key_env,
             pid,
@@ -337,6 +342,7 @@ struct RunArgs {
     bundle: Option<PathBuf>,
     provider: Option<ProviderArg>,
     model: Option<String>,
+    thinking: Option<Thinking>,
     base_url: Option<String>,
     api_key_env: Option<String>,
     pid: Option<u32>,
@@ -566,6 +572,9 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
     }
     if args.allow_confirm {
         config.headless_deny_confirm = false;
+    }
+    if args.thinking.is_some() {
+        config.thinking = args.thinking;
     }
     apply_provider_flags(
         &mut config,

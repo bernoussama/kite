@@ -54,7 +54,7 @@ flowchart LR
 | Fakes | `crates/core/src/fakes.rs` | Deterministic fake desktop/backend for offline tests and `--fake` |
 | Brain config | `crates/brain/src/config.rs` | `BrainConfig` from `~/.config/kite/config.{toml,json}` plus `KITE_*` env overrides; `save_changes` writes only changed keys |
 | AgentRunner | `crates/brain/src/runner.rs` | Observe → compose → provider stream → `Session::step`/`confirm` loop; refusal/staleness feedback, stall cap, `RunEvent`s, timings |
-| Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex`/`opencode` CLIs and their model lists, scripted fake |
+| Providers | `crates/brain/src/provider.rs` | `LlmProvider::stream_turn` over OpenAI-compatible SSE, Anthropic SSE, `claude`/`codex`/`opencode` CLIs and their model lists, scripted fake. `TurnRequest::thinking` becomes each one's own effort setting |
 | Protocol | `crates/brain/src/protocol.rs` | `emit_actions` tool schema; incremental SSE/tool-call parsing and non-streaming fallback |
 | Memory | `crates/brain/src/memory.rs` | Bounded Markdown memory into the system prompt; append-only `history.jsonl` timings |
 | Compositor | `crates/brain/src/compositor.rs` | Scaled clean JPEG plus optional annotated JPEG with numbered stroke polylines and normalised metadata |

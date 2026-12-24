@@ -24,7 +24,7 @@ fn check(scene: &str, dir: &Path) {
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
         "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
         // "luna" is typed, so the other models are not shown.
-        "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna"],
+        "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna", "Extra high"],
         "settings" => &[
             "Base URL",
             "Transcription",

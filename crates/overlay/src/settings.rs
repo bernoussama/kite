@@ -4,7 +4,7 @@ use crate::draft::{Field, ProviderKind, SettingsDraft, SttKind};
 use crate::state::UiMsg;
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
-use kite_brain::config::{CliTool, Microphone};
+use kite_brain::config::{CliTool, Microphone, Thinking};
 use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 pub const WINDOW: (f32, f32) = (640.0, 640.0);
@@ -137,11 +137,29 @@ fn model(s: &SettingsView) -> Vec<El> {
     if let Some(tool) = s.draft.provider().cli() {
         rows.push(labelled("", models(s, tool)));
     }
+    rows.push(labelled("Thinking", thinking(s)));
     if s.draft.shows(Field::BaseUrl) {
         rows.push(field(s, Field::BaseUrl, "Base URL"));
         rows.push(field(s, Field::KeyEnv, "API key variable"));
     }
     rows
+}
+
+fn thinking(s: &SettingsView) -> El {
+    let levels = std::iter::once(None).chain(Thinking::ALL.map(Some));
+    let options = levels.map(|level| {
+        let (key, label) = match level {
+            None => ("thinking-default", "Default"),
+            Some(Thinking::Low) => ("thinking-low", "Low"),
+            Some(Thinking::Medium) => ("thinking-medium", "Medium"),
+            Some(Thinking::High) => ("thinking-high", "High"),
+            Some(Thinking::XHigh) => ("thinking-xhigh", "Extra high"),
+            Some(Thinking::Max) => ("thinking-max", "Max"),
+        };
+        theme::choice(key, label, level == s.draft.thinking, true)
+            .on_press(move |s: &mut SettingsView| s.draft.thinking = level)
+    });
+    theme::choices("Thinking", options).shrink().flex_wrap()
 }
 
 /// The CLI's models that match what is typed in the field above. Choosing one fills it in.

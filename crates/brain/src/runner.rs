@@ -190,6 +190,7 @@ impl AgentRunner {
                 annotated_jpeg: composed.annotated_jpeg,
                 stroke_meta: composed.strokes,
                 max_tokens: self.config.max_tokens,
+                thinking: self.config.thinking,
             };
 
             on_event(RunEvent::Thinking);

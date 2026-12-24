@@ -63,6 +63,8 @@ cargo run -p kite -- stop                        # stop every running Kite
 Use Settings in the overlay, or edit the file:
 
 ```toml
+thinking = "low"                        # or "medium", "high", "xhigh", "max"; leave out for the model's default
+
 [provider]
 type = "openai_compat"                  # or "anthropic", "cli"
 base_url = "http://127.0.0.1:11434/v1"
@@ -81,7 +83,7 @@ open = "Super+Alt+A"
 ```
 
 Configuration lives in `~/.config/kite/config.toml` (or `config.json`) and can be overridden with
-`KITE_PROVIDER`, `KITE_BASE_URL`, `KITE_MODEL`, `KITE_STT`, `KITE_MEMORY_DIR` and friends. Markdown
+`KITE_PROVIDER`, `KITE_BASE_URL`, `KITE_MODEL`, `KITE_THINKING`, `KITE_STT`, `KITE_MEMORY_DIR` and friends. Markdown
 memory files (`user.md`, `instructions.md`, `memory.md`) and `history.jsonl` timings live in
 `~/.config/kite/memory`. Providers: OpenAI-compatible (OpenAI, OpenRouter, Ollama, DeepSeek,
 CLIProxyAPI), Anthropic, and the Claude Code, Codex and OpenCode CLIs. STT: local `hex` (Parakeet) or any
@@ -107,6 +109,8 @@ unless you pick one) and in its read-only sandbox.
 - OpenCode saves every session, so Kite deletes its own after each turn. Traces of a screenshot can stay in
   unused space of OpenCode's database file until it is overwritten.
 - Claude Code cannot list its models, so Kite offers the aliases for the latest ones.
+- Not every model has every thinking level. OpenCode and most APIs refuse one a model lacks. OpenCode needs a chosen model
+  to set a level; for a level of its own, leave Thinking on Default and type `provider/model#level` as the model.
 
 ### Speech
 
