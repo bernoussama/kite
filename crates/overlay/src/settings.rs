@@ -4,7 +4,7 @@ use crate::draft::{Field, ProviderKind, SettingsDraft, SttKind};
 use crate::state::UiMsg;
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
-use kite_brain::config::CliTool;
+use kite_brain::config::{CliTool, Microphone};
 use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
 pub const WINDOW: (f32, f32) = (640.0, 640.0);
@@ -156,7 +156,48 @@ fn speech(s: &SettingsView) -> Vec<El> {
         rows.push(field(s, Field::SttBaseUrl, "Base URL"));
         rows.push(field(s, Field::SttKeyEnv, "API key variable"));
     }
+    if s.draft.stt() != SttKind::Disabled {
+        rows.push(labelled("Microphone", microphone(s)));
+    }
     rows
+}
+
+fn microphone(s: &SettingsView) -> El {
+    let chosen = s.draft.microphone.as_ref();
+    let option = |label: String, microphone: Option<Microphone>| {
+        let key = microphone
+            .as_ref()
+            .map_or("mic-default".into(), |m| format!("mic-{}", m.id));
+        let selected = microphone.as_ref().map(|m| &m.id) == chosen.map(|m| &m.id);
+        theme::choice(key, label, selected, true).on_press(move |s: &mut SettingsView| {
+            s.draft.microphone = microphone.clone();
+        })
+    };
+    let found = lock(&s.hub.ui).microphones.clone();
+    let mut options = vec![option("System default".into(), None)];
+    let connected = found.iter().flatten().flatten();
+    options.extend(connected.map(|m| option(m.label().into(), Some(m.clone()))));
+    // Keep a choice that is not there now: it may only be unplugged.
+    if let Some(chosen) = chosen
+        && !found.iter().flatten().flatten().any(|m| m.id == chosen.id)
+    {
+        let label = match found {
+            Some(Ok(_)) => format!("{} (not connected)", chosen.label()),
+            _ => chosen.label().into(),
+        };
+        options.push(option(label, Some(chosen.clone())));
+    }
+    let note = match found {
+        None => Some(("Looking for microphones".into(), MUTED)),
+        Some(Ok(_)) => None,
+        Some(Err(why)) => Some((why, DANGER)),
+    };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(theme::choice_list("Microphone", options))
+        .children(note.map(|(note, color)| text(note).font(theme::SMALL).color(color)))
 }
 
 fn labelled(label: &'static str, control: El) -> El {

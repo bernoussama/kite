@@ -133,12 +133,35 @@ pub enum SttConfig {
     Disabled,
 }
 
+/// An audio input the user can choose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Microphone {
+    /// `host:device`. Stays the same when the device is unplugged and comes back.
+    pub id: String,
+    /// What the user calls it, kept so a missing one can be named.
+    #[serde(default)]
+    pub name: String,
+}
+
+impl Microphone {
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrainConfig {
     #[serde(default)]
     pub provider: ProviderConfig,
     #[serde(default)]
     pub stt: SttConfig,
+    /// None follows the desktop's default input.
+    #[serde(default)]
+    pub microphone: Option<Microphone>,
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
     #[serde(default = "default_max_tokens")]
@@ -181,6 +204,7 @@ impl Default for BrainConfig {
         Self {
             provider: ProviderConfig::default(),
             stt: SttConfig::default(),
+            microphone: None,
             max_turns: default_max_turns(),
             max_tokens: default_max_tokens(),
             image_max_width: default_image_max_width(),
@@ -669,6 +693,34 @@ model = "whisper-1"
 
         let json = serde_json::to_string_pretty(&toml_cfg).unwrap();
         assert_eq!(BrainConfig::from_json(&json).unwrap(), toml_cfg);
+    }
+
+    #[test]
+    fn a_microphone_is_added_to_an_old_file_and_removed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, old) in [
+            (
+                "config.toml",
+                "max_turns = 9 # few\n\n[stt]\ntype = \"hex_cli\"\n",
+            ),
+            ("config.json", "{\"max_turns\": 9}"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, old).unwrap();
+            let before = BrainConfig::from_file(&path).unwrap();
+            assert_eq!(before.microphone, None);
+
+            let mut chosen = before.clone();
+            chosen.microphone = Some(Microphone {
+                id: "pulseaudio:usb".into(),
+                name: "Desk".into(),
+            });
+            chosen.save_changes(&before, &path).unwrap();
+            assert_eq!(BrainConfig::from_file(&path).unwrap(), chosen);
+
+            before.save_changes(&chosen, &path).unwrap();
+            assert_eq!(BrainConfig::from_file(&path).unwrap(), before);
+        }
     }
 
     #[test]

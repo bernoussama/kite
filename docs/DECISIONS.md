@@ -116,3 +116,9 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: `BrainConfig::save_changes` writes only values that differ from the config loaded before the edit, through a temporary file and rename, following a symlink to its target.
 - **Why**: Environment overrides (`KITE_*`) stay temporary, hand-written comments and unknown keys survive, and a failed write does not truncate the user's config.
 - **Rejected alternatives**: Serialising the whole config over the file (drops comments and unknown keys, makes env overrides permanent); writing in place.
+
+### 2026-12-24: Microphones through cpal's PulseAudio host
+
+- **Choice**: Enable cpal's `pulseaudio` feature, which prefers PulseAudio or `pipewire-pulse` and falls back to ALSA. Save the chosen source's id and name; report a missing one instead of using another.
+- **Why**: ALSA lists plugins and raw cards that PipeWire holds busy, so it cannot fill a picker. The PulseAudio client is pure Rust and gives real names, stable ids and the default source. Recording from the wrong microphone unnoticed is worse than an error.
+- **Rejected alternatives**: cpal's `pipewire` feature, which needs libpipewire and bindgen to build; calling `pactl`; reading the mute state, which cpal does not expose, so the message suggests checking it.

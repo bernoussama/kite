@@ -24,3 +24,8 @@ unsafe_code = "forbid"
 # Hashing a full frame per observation is unusably slow unoptimised.
 [profile.dev.package.blake3]
 opt-level = 3
+
+# It clears a 1 MB buffer on every read. Unoptimised that is slower than the microphone, and
+# recordings run late or never end.
+[profile.dev.package.pulseaudio]
+opt-level = 3
