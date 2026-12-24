@@ -23,6 +23,8 @@ fn check(scene: &str, dir: &Path) {
         "hud-orb" => &["Open Kite"],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
         "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
+        // "luna" is typed, so the other models are not shown.
+        "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna"],
         "settings" => &[
             "Base URL",
             "Transcription",

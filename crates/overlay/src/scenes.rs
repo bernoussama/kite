@@ -2,11 +2,12 @@
 
 use crate::app::Hub;
 use crate::canvas::{self, CanvasView};
+use crate::draft::{Field, ProviderKind};
 use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
 use crate::state::{HudForm, StrokeDraft, UiMsg, UiState};
 use crate::theme;
-use kite_brain::config::{BrainConfig, Microphone};
+use kite_brain::config::{BrainConfig, CliTool, Microphone};
 use kite_brain::runner::RunEvent;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
@@ -14,12 +15,13 @@ use kite_core::screen_graph::{AxNode, AxTree, Frame, ScreenSnapshot, TileGrid};
 use rune::{App, AppSpec, Color, Cx, El, col, el, text};
 use std::sync::Arc;
 
-pub const SCENES: [&str; 5] = [
+pub const SCENES: [&str; 6] = [
     "hud-bar",
     "hud-orb",
     "guide-and-ink",
     "countdown",
     "settings",
+    "settings-models",
 ];
 
 const DISPLAY: (f32, f32) = (1280.0, 720.0);
@@ -61,8 +63,11 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
                 .args(flags.to_vec())
                 .try_run()
         }
-        "settings" => {
+        "settings" | "settings-models" => {
             hub.change(|ui| ui.microphones = Some(Ok(microphones())));
+            if scene == "settings-models" {
+                hub.change(opencode);
+            }
             let spec = AppSpec::without_init("Settings", settings::WINDOW, settings::view);
             App::new_with(spec, move || SettingsView::new(hub))
                 .args(flags.to_vec())
@@ -84,6 +89,25 @@ fn hub() -> Hub {
     };
     // Nothing listens: a scene only shows state.
     Hub::new(&config, vec![display()]).0
+}
+
+fn opencode(ui: &mut UiState) {
+    let tool = CliTool::OpenCode;
+    ui.settings.set_provider(ProviderKind::Cli(tool));
+    ui.settings.set(Field::Model, "luna");
+    let models = [
+        "openai",
+        "openai-fast",
+        "opencode-go",
+        "zai",
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+    .iter()
+    .flat_map(|p| [format!("{p}/gpt-6-luna"), format!("{p}/glm-5.4")]);
+    ui.models.insert(tool, Ok(models.collect()));
 }
 
 fn microphone(name: &str) -> Microphone {
