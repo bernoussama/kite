@@ -4,7 +4,7 @@ use crate::canvas::{self, CanvasView};
 use crate::draft::SettingsDraft;
 use crate::hud::{self, HudView};
 use crate::settings::{self, SettingsView};
-use crate::state::{Tone, UiMsg, UiState, UserIntent, relative_to};
+use crate::state::{HudForm, Tone, UiMsg, UiState, UserIntent, relative_to};
 use kite_brain::config::BrainConfig;
 use kite_brain::runner::RunEvent;
 use kite_core::coords::{DisplayRect, GlobalPt};
@@ -16,6 +16,10 @@ use rune::{
 };
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// How long a cleared frame may take to reach the screen.
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A panic elsewhere must not take the Stop and Cancel buttons down with it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,7 +128,7 @@ impl Hub {
 pub(crate) struct Flags {
     click_through: bool,
     settings_open: bool,
-    /// The agent is working, so keystrokes must reach the app it drives and not Kite.
+    /// Keystrokes must reach the app below: the agent is driving it, or the bar is folded.
     keys_released: bool,
 }
 
@@ -134,7 +138,7 @@ impl Flags {
         Self {
             click_through: ui.click_through_for(),
             settings_open: ui.settings_open,
-            keys_released: ui.hud.running && !deciding,
+            keys_released: (ui.hud.running && !deciding) || ui.hud.form == HudForm::Orb,
         }
     }
 }
@@ -155,6 +159,23 @@ fn canvas_input(click_through: bool) -> OverlayInput {
 }
 
 impl Surfaces {
+    /// Report to `done` when each surface's next frame is on screen, or that it never will be.
+    fn after_presented(&self, done: &Sender<bool>) -> usize {
+        fn watch<S: 'static>(surface: &OverlayHandle<S>, done: Sender<bool>) {
+            // From inside the update, so an earlier frame still on its way cannot count.
+            surface.update(move |_, tx| {
+                tx.after_presented(move |_: &mut S, outcome, _| {
+                    let _ = done.send(outcome.is_presented());
+                });
+            });
+        }
+        for canvas in &self.canvases {
+            watch(canvas, done.clone());
+        }
+        watch(&self.hud, done.clone());
+        self.canvases.len() + 1
+    }
+
     fn apply(&mut self, flags: Flags) {
         let before = std::mem::replace(&mut self.applied, flags);
         for canvas in &self.canvases {
@@ -166,8 +187,11 @@ impl Surfaces {
             }
             canvas.update(|_, _| {});
         }
-        if flags.keys_released && !before.keys_released {
-            self.hud.release_keys();
+        match (before.keys_released, flags.keys_released) {
+            (false, true) => self.hud.release_keys(),
+            // Without this, clicking the text field would leave the keys with the app below.
+            (true, false) => self.hud.request_keys(),
+            _ => {}
         }
         self.hud.update(|_, _| {});
         match (before.settings_open, flags.settings_open) {
@@ -209,12 +233,85 @@ impl OverlayController {
         self.hub.move_cursor(to);
     }
 
+    /// The run is over, however it ended.
+    pub fn end_run(&self) {
+        self.hub.change(UiState::end_run);
+    }
+
+    /// Fold the command bar, or open it ready to type.
+    pub fn toggle(&self) {
+        if self.read(|ui| ui.hud.form) == HudForm::Bar {
+            return self.dispatch(UiMsg::SetForm(HudForm::Orb));
+        }
+        self.dispatch(UiMsg::SetForm(HudForm::Bar));
+        if let Some(surfaces) = lock(&self.hub.surfaces).as_ref()
+            && !surfaces.applied.keys_released
+        {
+            surfaces.hud.request_keys();
+            surfaces
+                .hud
+                .update(|_, tx| tx.focus_when_shown("prompt", false));
+        }
+    }
+
+    /// Say whether the global key `name` stops the agent now, so the countdown can offer it.
+    pub fn stop_key(&self, name: &str, works: bool) {
+        self.hub.change(|ui| {
+            ui.stop_keys.retain(|key| key != name);
+            if works {
+                ui.stop_keys.push(name.into());
+            }
+        });
+    }
+
+    pub fn note(&self, text: impl Into<String>) {
+        self.hub.change(|ui| ui.set_status(Tone::Normal, text));
+    }
+
+    /// Show a problem outside a run.
+    pub fn fail(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.hub.change(|ui| {
+            ui.log(Tone::Error, text.clone());
+            ui.set_status(Tone::Error, text);
+        });
+    }
+
+    /// Take everything Kite draws off the screen until the result is dropped. Returns once
+    /// the empty frames are being shown, or fails if that cannot be confirmed. Wayland has no
+    /// way to leave a surface out of a screenshot.
+    pub fn clear(&self) -> Result<Cleared, String> {
+        let cleared = Cleared(self.hub.clone());
+        self.hub.change(|ui| ui.capturing = true);
+        let (done, shown) = channel();
+        let waiting = lock(&self.hub.surfaces)
+            .as_ref()
+            .map_or(0, |surfaces| surfaces.after_presented(&done));
+        let deadline = Instant::now() + CLEAR_TIMEOUT;
+        for _ in 0..waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if shown.recv_timeout(left) != Ok(true) {
+                return Err("Kite could not clear its overlay for the screenshot".into());
+            }
+        }
+        Ok(cleared)
+    }
+
     pub fn read<R>(&self, f: impl FnOnce(&UiState) -> R) -> R {
         f(&lock(&self.hub.ui))
     }
 
     pub fn quit(&self) {
         self.app.quit();
+    }
+}
+
+/// Kite's overlay is off the screen while this lives.
+pub struct Cleared(Hub);
+
+impl Drop for Cleared {
+    fn drop(&mut self) {
+        self.0.change(|ui| ui.capturing = false);
     }
 }
 

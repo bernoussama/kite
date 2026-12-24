@@ -303,7 +303,7 @@ fn redact(n: &mut AxNode) {
 }
 
 /// One observation of the captured display and its focused window.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScreenSnapshot {
     pub displays: Vec<DisplayRect>,
     /// The display `frame` and `tiles` describe.

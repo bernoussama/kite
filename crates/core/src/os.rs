@@ -95,6 +95,8 @@ pub enum StopChannel {
     StopFile,
     Signal,
     PhysicalInput,
+    /// Kite's own Stop and Cancel controls.
+    User,
 }
 
 impl std::fmt::Display for StopChannel {
@@ -103,6 +105,7 @@ impl std::fmt::Display for StopChannel {
             Self::StopFile => "stop file",
             Self::Signal => "SIGUSR1",
             Self::PhysicalInput => "physical input",
+            Self::User => "you",
         })
     }
 }

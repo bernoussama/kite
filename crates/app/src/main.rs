@@ -1,4 +1,8 @@
-use clap::{Parser, Subcommand, ValueEnum};
+mod gui;
+mod stop;
+mod voice;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use kite_brain::audio::OpenAiCompatStt;
 use kite_brain::config::{BrainConfig, CliTool, ProviderConfig, SttConfig};
 use kite_brain::provider::{LlmProvider, ScriptedFakeProvider, provider_from_config};
@@ -8,7 +12,8 @@ use kite_core::annotation::AnnotationBundle;
 use kite_core::coords::NormPt;
 use kite_core::fakes::{self, FakeInputInjector};
 use kite_core::os::{
-    PlatformCapabilities, PlatformError, Result as OsResult, Status, SttProvider, WindowQuery,
+    Platform, PlatformCapabilities, PlatformError, Result as OsResult, Status, SttProvider,
+    WindowQuery,
 };
 use kite_core::safety::SafetyGate;
 use kite_core::screen_graph::ProcessRef;
@@ -22,8 +27,22 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// Without a command, `gui`
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+}
+
+#[derive(Args, Default)]
+struct GuiArgs {
+    /// Open this .hexannotation package
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Use the built-in fake desktop and a scripted model
+    #[arg(long)]
+    fake: bool,
+    /// Use this configuration file instead of ~/.config/kite/config.{toml,json}
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -62,6 +81,8 @@ enum ProviderArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the overlay: draw, speak or type, then watch or stop the agent
+    Gui(GuiArgs),
     /// Report what Kite can do on this machine
     Doctor {
         #[arg(long)]
@@ -123,7 +144,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let command = Cli::parse().command;
+    let result = match command.unwrap_or(Command::Gui(GuiArgs::default())) {
+        Command::Gui(args) => gui::run(args),
         Command::Doctor { json } => doctor(json),
         Command::DryRun { text, fake } => dry_run(text, fake),
         Command::Run {
@@ -215,11 +238,7 @@ fn report(c: &PlatformCapabilities) -> String {
 }
 
 fn dry_run(text: String, fake: bool) -> Result<(), Box<dyn Error>> {
-    let mut platform = if fake {
-        fakes::platform()
-    } else {
-        kite_platform::detect_platform()
-    };
+    let mut platform = platform(fake);
     // The gate already refuses every write in this mode. Swapping the injector out as
     // well means no real one even exists in the process.
     let input = FakeInputInjector::default();
@@ -516,6 +535,33 @@ fn fake_turn(mode: RunMode) -> Vec<AgentAction> {
     }
 }
 
+fn platform(fake: bool) -> Platform {
+    if fake {
+        fakes::platform()
+    } else {
+        kite_platform::detect_platform()
+    }
+}
+
+fn provider(config: &BrainConfig, mode: RunMode, fake: bool) -> Box<dyn LlmProvider> {
+    if fake {
+        Box::new(ScriptedFakeProvider::new(vec![fake_turn(mode)]))
+    } else {
+        provider_from_config(&config.provider)
+    }
+}
+
+fn gate(mode: RunMode, bound_app: Option<ProcessRef>) -> Result<SafetyGate, &'static str> {
+    Ok(match mode {
+        RunMode::DryRun => SafetyGate::dry_run(),
+        RunMode::Guide => SafetyGate::guide(),
+        RunMode::Background => {
+            SafetyGate::background(bound_app.ok_or("Background mode requires a bound app process")?)
+        }
+        RunMode::Drive => SafetyGate::drive(),
+    })
+}
+
 fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
     let mut config = match &args.config {
         Some(path) => BrainConfig::from_file(path)?,
@@ -536,11 +582,7 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
     );
     let mode = args.mode;
 
-    let mut platform = if args.fake {
-        fakes::platform()
-    } else {
-        kite_platform::detect_platform()
-    };
+    let mut platform = platform(args.fake);
     let bound_app: Option<ProcessRef> = match mode {
         RunMode::Background => {
             if let Some(pid) = args.pid {
@@ -564,14 +606,7 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
             None => None,
         },
     };
-    let gate = match mode {
-        RunMode::DryRun => SafetyGate::dry_run(),
-        RunMode::Guide => SafetyGate::guide(),
-        RunMode::Background => {
-            SafetyGate::background(bound_app.ok_or("Background mode requires a bound app process")?)
-        }
-        RunMode::Drive => SafetyGate::drive(),
-    };
+    let gate = gate(mode, bound_app)?;
 
     let stt = stt_provider(&config.stt);
     let (request, stt_ms) = resolve_request(
@@ -582,15 +617,12 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
         stt.as_ref(),
         bound_app,
     )?;
-    let provider: Box<dyn LlmProvider> = if args.fake {
-        Box::new(ScriptedFakeProvider::new(vec![fake_turn(mode)]))
-    } else {
-        provider_from_config(&config.provider)
-    };
+    let provider = provider(&config, mode, args.fake);
     let mut runner = AgentRunner::new(provider, config).with_stt_ms(stt_ms);
     let mut session = Session::new(platform, gate);
     let summary = runner.run(&mut session, request, |event| match event {
         RunEvent::Observing => println!("observing..."),
+        RunEvent::Observed(_) => {}
         RunEvent::Thinking => println!("thinking..."),
         RunEvent::ActionPlanned(action) => println!("planned   {}", describe(&action)),
         RunEvent::ActionExecuted(action) => println!("executed  {}", describe(&action)),
@@ -724,7 +756,7 @@ mod tests {
         for mode in ["dry-run", "guide", "background", "drive"] {
             let cli = Cli::try_parse_from(["kite", "run", "--mode", mode, "--fake"])
                 .unwrap_or_else(|e| panic!("mode {mode}: {e}"));
-            assert!(matches!(cli.command, Command::Run { .. }));
+            assert!(matches!(cli.command, Some(Command::Run { .. })));
         }
         for provider in [
             "openai-compat",
@@ -757,7 +789,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Run {
+            Some(Command::Run {
                 mode,
                 pid,
                 text,
@@ -767,7 +799,7 @@ mod tests {
                 bundle,
                 fake,
                 ..
-            } => {
+            }) => {
                 assert!(matches!(mode, ModeArg::Background));
                 assert_eq!(pid, Some(4242));
                 assert_eq!(text, "hi");

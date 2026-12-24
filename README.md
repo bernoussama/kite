@@ -6,14 +6,48 @@ Inspired by OpenAI Skydive, [Freefall](https://github.com/walidboulanouar/freefa
 
 See [PILLARS.md](PILLARS.md) for the locked intent and architecture pillars.
 
-## Try it
+## Run it
+
+Needs a Rust toolchain and, on Linux, `pkg-config` with the development files of libxkbcommon, wayland,
+ALSA and D-Bus. `grim` takes the screenshots.
 
 ```sh
+cargo run --release -p kite                      # open the overlay
+cargo run -p kite -- gui --fake                  # a fake desktop and scripted model behind the real overlay
+cargo run -p kite -- gui --bundle note.hexannotation
 cargo run -p kite -- doctor                      # what works on this machine (--json for scripts)
-cargo run -p kite -- dry-run --text "hello"      # observe the screen and plan; injects nothing
-cargo run -p kite -- dry-run --fake              # the same on a built-in fake desktop, on any OS
+```
 
-# Run the agent loop in any of the four modes
+Type, speak or draw what you want, choose a mode and press Run:
+
+| Mode | What Kite does |
+|---|---|
+| Dry run | Plans and logs. Touches nothing. |
+| Guide | Draws on your screen to show you where to go. |
+| Background | Works in the app in front through accessibility, without your pointer. |
+| Drive | Uses the pointer and keyboard. Let go of both: touching either stops it. |
+
+Anything destructive counts down for five seconds first. Cancel, Stop, the stop hotkey and
+`kite stop` all prevent it. "Open annotation" next to the pen loads a `.hexannotation` package.
+
+### Hotkeys
+
+| Default | Does |
+|---|---|
+| `Super+Alt+A` | Open or fold Kite (then click the text field to type) |
+| `Super+Alt+P` | Pen on or off |
+| `Super+Alt+V` | Speak while held |
+| `Super+Alt+Escape` | Stop |
+
+They need a compositor with `xx_hotkey_manager_v1`, such as Hyprland 0.57. Elsewhere Kite says so and
+the buttons do the same. Hyprland does not give apps plain Esc; Esc twice on the physical keyboard also
+stops a run if you are in the `input` group (`kite doctor` tells). To stop Kite from your own binding,
+have it run `kite stop`.
+
+### Command line
+
+```sh
+cargo run -p kite -- dry-run --text "hello"      # observe the screen and plan; injects nothing
 cargo run -p kite -- run --mode dry-run --text "click save" --fake
 cargo run -p kite -- run --mode guide --bundle note.hexannotation
 cargo run -p kite -- run --mode background --pid 1234 --text "fill the form"
@@ -21,6 +55,24 @@ cargo run -p kite -- run --mode drive --text "open settings" --allow-confirm
 cargo run -p kite -- run --mode drive --audio recording.wav --provider openai-compat \
   --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b
 cargo run -p kite -- stop                        # stop every running Kite
+```
+
+## Configure it
+
+Use Settings in the overlay, or edit the file:
+
+```toml
+[provider]
+type = "openai_compat"                  # or "anthropic", "cli"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b"
+api_key_env = "MY_API_KEY"              # the variable's name, never the key
+
+[stt]
+type = "hex_cli"                        # or "openai_compat", "disabled"
+
+[hotkeys]                               # restart Kite after changing these
+open = "Super+Alt+A"
 ```
 
 Configuration lives in `~/.config/kite/config.toml` (or `config.json`) and can be overridden with
@@ -32,3 +84,16 @@ OpenAI-compatible `/v1/audio/transcriptions` server.
 
 `cargo test --workspace` runs offline on any OS. `scripts/live-wayland-test.sh` drives a real GTK
 window inside a throwaway headless compositor, without touching your own desktop.
+
+## What the model sees
+
+Each turn sends a picture of **the whole display** to the provider you configured, with password fields
+of the focused window blacked out. Other windows, terminals and secrets shown as plain text are not
+hidden. The default provider is a local server, so nothing leaves the machine until you change it.
+
+## Not tested yet
+
+- Kite ran on isolated Hyprland 0.57.2 and labwc, not on a daily desktop: several or scaled displays,
+  physical mouse and keyboard takeover, the microphone and real models are untested in the overlay.
+- Displays plugged in while Kite runs get no overlay until it restarts.
+- macOS and Windows backends are stubs. Portal sessions are not implemented.

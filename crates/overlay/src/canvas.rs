@@ -294,6 +294,7 @@ pub fn view(s: &CanvasView, _: &mut Cx<CanvasView>) -> El {
 
     let mut root = el()
         .key("canvas")
+        .layer_opacity(theme::shown(&ui))
         .w_full()
         .h_full()
         .child(

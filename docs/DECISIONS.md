@@ -25,9 +25,94 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: `AxTree::new` redacts password/secret nodes and descendants at construction; password text is never requested from AT-SPI; sensitive bounds are blacked out in the captured frame before tile hashing.
 - **Why**: Structurally prevents secrets from entering model-visible snapshots or tile hashes instead of filtering them at use sites.
 - **Rejected alternatives**: Filtering sensitive fields when formatting prompts or plans.
+- **Known limit & open owner choice**: Because `Session::observe` queries AT-SPI for the focused window only while capturing the full display, blackout covers only AT-SPI-reported password fields in the focused window; secrets in other windows, apps without AT-SPI, or plain text (terminals, `.env` files, editors) stay in the JPEG sent to the provider. Default unconfigured `BrainConfig` uses local loopback `openai_compat` (`http://127.0.0.1:11434/v1`, `qwen2.5:7b`, empty `api_key_env`) and local `hex_cli` STT. Simplest fix (pillar change, awaiting owner decision): black out everything outside `window.bounds` inside `ScreenSnapshot::new` before the frame leaves `Session::observe`, with opt-in when full-display context is needed.
 
 ### 2026-12-24: Native wlr/Wayland backends first, portals probed only
 
 - **Choice**: Choose Hyprland when native capture and virtual pointer globals are present, Wlroots without window identity, Portal when only portals exist, else None. Portal capture/remote-desktop sessions are only probed (restore-token storage exists) and return `Unsupported`.
 - **Why**: Hyprland/wlroots is the first-class target; keeping portal scope to probing avoids shipping an untested consent/session flow while still reporting capability in `doctor`.
 - **Rejected alternatives**: Blocking native backends on a full XDG portal implementation.
+
+### 2026-12-24: Brain stays a thin client over Session
+
+- **Choice**: The `AgentRunner` loop emits nothing directly; every `AgentAction` passes through `kite_core::session::Session::step`/`confirm` and the `SafetyGate`, even in fake/scripted runs. Stale refusals abort the remaining actions in that turn's batch and feed an explanation into the next turn.
+- **Why**: Keeps the safety boundary structurally impossible to bypass from the brain or a provider, and prevents the model from spending a whole batch on a screen that already changed.
+- **Rejected alternatives**: Letting the runner call injectors/accessibility directly in DryRun or fake modes, or continuing the batch after a stale refusal.
+
+### 2026-12-24: Dual JPEG vision context with annotated strokes
+
+- **Choice**: Send the model a clean scaled JPEG plus, only when ink exists, a second JPEG with numbered high-contrast polylines/badges and normalised stroke bbox metadata. Both derive from the already redacted ScreenGraph frame; password fields stay blacked out in both AX text and pixels.
+- **Why**: Numbers map strokes to metadata without relying on model vision to trace raw lines, while the clean image avoids overlay clutter when annotation is not needed.
+- **Rejected alternatives**: Sending only raw strokes or only an annotated image; drawing annotations over the unredacted capture.
+
+### 2026-12-24: One streaming provider trait with non-streaming fallback
+
+- **Choice**: All providers implement `LlmProvider::stream_turn` returning an iterator of `Result<AgentAction, ProviderError>`. SSE parsers (OpenAI `tool_calls`/content deltas, Anthropic `input_json_delta`) feed a brace-scanning protocol parser that emits actions incrementally; JSON bodies and CLI output fall back to whole-response parsing. Actions are collected per turn before execution, preserving batch semantics.
+- **Why**: Uniform handling lets the runner emit `ActionPlanned` early for low first-action latency without committing to per-token control flow, and tolerates providers that ignore streaming.
+- **Rejected alternatives**: Separate streaming and blocking provider traits; executing actions mid-stream before the turn output is complete.
+
+### 2026-12-24: Markdown memory and timing history on disk
+
+- **Choice**: Load `user.md`, `instructions.md`, `memory.md` with per-file/total byte caps into the system prompt, and append per-run timings to `history.jsonl` in the memory dir.
+- **Why**: Plain files are inspectable and editable by the user, bounded so memory cannot silently bloat prompts, and timings expose STT/first-action/total latency.
+- **Rejected alternatives**: Embedding memory in config or an opaque database; loading unbounded files.
+
+### 2026-12-24: Overlay surfaces use Rune OverlaySpec (wlr-layer-shell)
+
+- **Choice**: Canvases and the HUD are Rune `OverlaySpec` surfaces (`OverlayPlacement::FullScreen` for canvases, bottom edge `AboveOverlays` for the HUD), not `WindowOptions::overlay` windows.
+- **Why**: At the pinned Rune revision (`60692252`), `WindowOptions::overlay` can neither position nor raise a window on Wayland, so on Hyprland it would behave as an ordinary window instead of a layer-shell overlay above other windows.
+- **Rejected alternatives**: `WindowOptions::overlay`; ordinary windows without layer-shell.
+
+### 2026-12-24: Run Now records approval but never skips the countdown
+
+- **Choice**: The HUD's "Run Now" button sets `CountdownBanner.approved` and emits `UserIntent::ApproveCountdown`, but does not shorten or bypass the 5 second countdown. `SafetyGate::confirm` still refuses with `Refusal::CountdownRunning` until `ready_at`; the banner stays visible and Cancel keeps working until then.
+- **Why**: The countdown is a safety invariant enforced by the gate; the overlay reports user intent and must not be able to weaken the gate's timing guarantee.
+- **Rejected alternatives**: Letting the UI bypass or shorten the gate's countdown when the user clicks Run Now.
+
+### 2026-12-24: One Rune-free reducer behind a shared hub drives the overlay
+
+- **Choice**: All overlay state lives in `state.rs` (`UiState` with `update(UiMsg)` and `apply_run_event(RunEvent)`) with no Rune types, held behind a shared `Hub`; `OverlayController` drives it from any thread and forwards `UserIntent`s to the application. Only the user's pen enables canvas pointer capture (`click_through_for()`); no agent mode ever captures the pointer.
+- **Why**: Keeps state testable and Rune-free ahead of UI wiring, lets agent threads update surfaces safely, and guarantees agent-driven modes cannot steal input from the desktop while still letting the user draw when they choose.
+- **Rejected alternatives**: Rune-owned widget state or agent modes that capture the pointer; separate per-surface state copies.
+
+### 2026-12-24: Full-display capture stays, without focused-window blackout
+
+- **Choice**: The model gets the whole captured display. Only fields the focused window's accessibility tree reports as secret are blacked out. Decided by the owner.
+- **Why**: Annotate-to-Act often points at things outside the focused window. Secrets in other windows, in apps without AT-SPI or shown as ordinary text do reach the configured provider.
+- **Rejected alternatives**: Blacking out everything outside the focused window; an opt-in flag for full-display capture.
+
+### 2026-12-24: Cancel and Stop are a per-run stop channel that does not arm Drive
+
+- **Choice**: The overlay's Cancel, Stop and Esc set a latch created for each run and wrapped around the platform's `StopMonitor`. `armed()` still lists only the other channels.
+- **Why**: `Session::confirm` already polls that monitor until the action, so a cancel needs no second path, and an old cancel cannot reach the next run. A button in Kite's own window is not a kill switch if that window hangs, so it must not let Drive start.
+- **Rejected alternatives**: A cancel method on `Session`; one global latch reset between runs.
+
+### 2026-12-24: The countdown names only a key that is bound
+
+- **Choice**: Kite asks for plain Esc during a run and always binds `Super+Alt+Escape`. The Cancel button shows whichever the compositor granted, or no key.
+- **Why**: Hyprland 0.57.2 refuses plain Esc. A fixed "Cancel (Esc)" label was tested there, did nothing, and the destructive click ran.
+- **Rejected alternatives**: Exclusive keyboard focus for the HUD, which would take keys from the app Drive types into; editing the user's Hyprland config.
+
+### 2026-12-24: Clear the overlay for each screenshot and wait for the frame
+
+- **Choice**: Draw the overlay transparent, wait until every surface's empty frame is presented, capture, restore on drop. Fail the capture if that is not confirmed within a second.
+- **Why**: `exclude_from_capture` does nothing on Wayland, and a fixed delay would sometimes leak Kite into the picture. The cost is a visible blink per look.
+- **Rejected alternatives**: Unmapping the surfaces, which loses focus and layer order; sleeping; masking Kite's area, which hides what is under it.
+
+### 2026-12-24: Physical takeover depends on the mode
+
+- **Choice**: Any key or mouse movement stops Drive, armed one second after Run. Guide, Background and Dry-run need Esc twice.
+- **Why**: Only Drive shares the pointer with the user, who has just used the mouse to press Run.
+- **Rejected alternatives**: Any input stopping every mode, which would end a Background run as soon as the user works on.
+
+### 2026-12-24: Hotkeys through a vendored Hyprland protocol
+
+- **Choice**: Vendor `xx-hotkey-v1.xml` and generate its client code, with the `Interface` tables written by hand.
+- **Why**: The generated tables need `unsafe`, which the workspace forbids. The protocol gives press and release, which push-to-talk needs, without touching the user's config.
+- **Rejected alternatives**: The GlobalShortcuts portal, which leaves the chords to the user's config; `hyprctl keyword bind`.
+
+### 2026-12-24: Saving settings merges only changed keys
+
+- **Choice**: `BrainConfig::save_changes` writes only values that differ from the config loaded before the edit, through a temporary file and rename, following a symlink to its target.
+- **Why**: Environment overrides (`KITE_*`) stay temporary, hand-written comments and unknown keys survive, and a failed write does not truncate the user's config.
+- **Rejected alternatives**: Serialising the whole config over the file (drops comments and unknown keys, makes env overrides permanent); writing in place.

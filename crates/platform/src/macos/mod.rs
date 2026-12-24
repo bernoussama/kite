@@ -3,6 +3,8 @@
 use kite_core::os::{Platform, PlatformError, Result};
 use std::path::PathBuf;
 
+pub use crate::unsupported::arm_stop;
+
 const OS: &str = "macOS";
 
 pub fn detect_platform() -> Platform {

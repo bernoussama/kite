@@ -13,6 +13,7 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
+bitflags = "2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rustix = { version = "1", features = ["fs"] }
 signal-hook = "0.4"
@@ -20,6 +21,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
 zbus = "5.19"
 
 [dev-dependencies]

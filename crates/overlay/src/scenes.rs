@@ -50,6 +50,7 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "countdown" => {
+            hub.change(|ui| ui.stop_keys.push("Super+Alt+Escape".into()));
             hub.change(countdown);
             hud_app(hub).args(flags.to_vec()).try_run()
         }
@@ -99,6 +100,7 @@ fn bar(ui: &mut UiState) {
     ] {
         ui.apply_run_event(&event);
     }
+    ui.end_run();
     ui.update(UiMsg::TogglePen);
     draw(ui, vec![[100.0, 100.0], [300.0, 100.0]]);
     ui.update(UiMsg::SetPrompt("Now turn on two-factor sign-in".into()));

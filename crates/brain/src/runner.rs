@@ -12,6 +12,7 @@ use kite_core::os::{PlatformError, StopChannel};
 use kite_core::safety::{COUNTDOWN_SECS, Refusal};
 use kite_core::screen_graph::{ProcessRef, ScreenSnapshot};
 use kite_core::session::{Outcome, Session};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// How many turns without any permitted action before stopping.
@@ -29,11 +30,16 @@ pub struct AgentRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RunEvent {
     Observing,
+    /// What the model is about to be shown. Later events name controls only this can place.
+    Observed(Arc<ScreenSnapshot>),
     Thinking,
     ActionPlanned(AgentAction),
     ActionExecuted(AgentAction),
     GuideDraw(Vec<OverlayCmd>),
-    CountdownStarted { secs: u64, reason: String },
+    CountdownStarted {
+        secs: u64,
+        reason: String,
+    },
     Refused(Refusal),
     Done(String),
     Error(String),
@@ -133,9 +139,15 @@ impl AgentRunner {
         let mut outcome: Option<RunOutcome> = None;
 
         while turns < self.config.max_turns && outcome.is_none() {
+            // Without this a stop between turns would send one more screenshot out.
+            if let Some(channel) = session.platform.stop.poll() {
+                on_event(RunEvent::Refused(Refusal::Stopped(channel)));
+                outcome = Some(RunOutcome::Stopped(channel));
+                break;
+            }
             on_event(RunEvent::Observing);
             let seen = match session.observe() {
-                Ok(seen) => seen,
+                Ok(seen) => Arc::new(seen),
                 Err(err) => {
                     on_event(RunEvent::Error(err.to_string()));
                     let _ = finish_timing(
@@ -149,6 +161,7 @@ impl AgentRunner {
                     return Err(BrainError::Platform(err));
                 }
             };
+            on_event(RunEvent::Observed(seen.clone()));
             let composed = match compositor::compose(
                 seen.frame(),
                 &req.strokes,
@@ -200,6 +213,11 @@ impl AgentRunner {
             let mut actions: Vec<AgentAction> = Vec::new();
             let mut protocol_errors: Vec<String> = Vec::new();
             for item in stream {
+                if let Some(channel) = session.platform.stop.poll() {
+                    on_event(RunEvent::Refused(Refusal::Stopped(channel)));
+                    outcome = Some(RunOutcome::Stopped(channel));
+                    break;
+                }
                 match item {
                     Ok(action) => {
                         if first_action_ms.is_none() {
@@ -213,6 +231,10 @@ impl AgentRunner {
                         protocol_errors.push(err.to_string());
                     }
                 }
+            }
+
+            if outcome.is_some() {
+                break;
             }
 
             let mut turn_executed = 0usize;
