@@ -96,9 +96,36 @@ flowchart LR
   backend method taking raw `InputOp`/`AxOp`.
 - **Session is the only action path.** The brain and overlay never call backends directly;
   every `AgentAction` goes through `Session::step`/`confirm`, including fake providers.
-- **Secret handling is structural, within the focused window's AT-SPI view.** Password text
-  is never requested, sensitive bounds are blacked out before hashing; overlay `describe()`
-  logs character counts, never typed text. Plain text outside AT-SPI is not covered.
+- **Secret handling is structural, within the focused window's AT-SPI view.** `AxTree::new`
+  is the only constructor; it redacts password roles/attributes and descendants, password text
+  is never requested from AT-SPI, and reported sensitive bounds are blacked out in the frame
+  *before* tile hashing and JPEG composition. **Limit:** `Session::observe` queries AT-SPI
+  for the **focused window only**, while capturing the **entire display**; secrets in other
+  windows on that display, in apps without AT-SPI, or as ordinary text (terminals, `.env`
+  files, editors) remain in the JPEG sent to the configured provider. The overlay's
+  `describe()` logs character counts, never typed text.
+- **Default provider & open redaction choice.** Unconfigured `BrainConfig::default()` uses
+  `openai_compat` on local loopback `http://127.0.0.1:11434/v1` (`qwen2.5:7b`, empty
+  `api_key_env`) and local `hex_cli` STT; screen content only leaves the machine once a remote
+  or CLI provider is configured. **Open pillar decision for owner:** black out everything
+  outside `window.bounds` inside `ScreenSnapshot::new` before leaving `Session::observe` (with
+  opt-in for full-display tasks), vs keeping full-display capture as-is.
+- **Freshness guards.** Window identity/bounds, node bounds/role/name, focus and the tile hash
+  under a target point must match between `seen` and `now`. After a stale refusal the runner
+  aborts the rest of the batch and feeds staleness back before re-observing.
+- **Countdown honesty.** A destructive countdown refuses if `armed` is empty (`NoStopChannel`);
+  `confirm()` re-runs every check. Headless runs deny confirmation unless `--allow-confirm`.
+  The typed-text buffer joins text across actions (`su` + `do` is judged as `sudo`).
+- **Stop channels.** Stop file fires on any change since arming; symlinks refused. Physical
+  input from `/dev/input` stops Drive by default, so `ydotool` must never be used. Virtual
+  Wayland input does not appear in `/dev/input`.
+- **Keyboard.** Fixed US XKB keymap via `zwp_virtual_keyboard_v1`; `wtype` only for characters
+  or keys that keymap lacks, fed over stdin.
+- **Tile history.** `Session` keeps one `TileGrid` per display across snapshots so revision
+  numbers and dirty rects stay meaningful.
+- **Provider abstraction.** One `LlmProvider` trait with a streaming iterator of `Result<
+  AgentAction, ProviderError>`; CLI providers write prompts via private temp files, and the
+  parser supports non-streaming JSON responses as fallback.
 - **Overlay never acts on the desktop.** "Run Now" only records approval
   (`UserIntent::ApproveCountdown`); `SafetyGate::confirm` still refuses until `ready_at`
   (`Refusal::CountdownRunning`), and Cancel remains live.
@@ -129,3 +156,7 @@ flowchart LR
 - **Countdown banner forces the HUD bar** and cannot be folded to the orb while pending.
 - **One run at a time.** `Submit` is ignored while running or when prompt and ink are empty;
   mode cannot change while running; `TogglePen` is refused while running.
+- **Honest limits today:** injection was live-tested on headless labwc, not Hyprland itself.
+  Portal capture/remote-desktop sessions are only probed. macOS and Windows are stubs. The
+  destructive classifier is label/keyword based. Memory
+  files are loaded, not written automatically except explicit notes and timings.
