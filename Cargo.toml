@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/platform", "crates/brain", "crates/app"]
+members = ["crates/core", "crates/platform", "crates/brain", "crates/overlay", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 kite-core = { path = "crates/core" }
 kite-platform = { path = "crates/platform" }
 kite-brain = { path = "crates/brain" }
+kite-overlay = { path = "crates/overlay" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
