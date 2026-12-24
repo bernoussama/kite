@@ -80,12 +80,12 @@ flowchart LR
 4. **Think**: the runner sends the system prompt (mode rules + bounded memory), history, AX
    summary, images and stroke metadata to the provider; actions stream out via the parser and
    emit `RunEvent::ActionPlanned` as they arrive.
-5. **Act**: each action goes through `Session::step`/`confirm`. `SafetyGate` re-observes and
-   judges with `Permit<T>`; DryRun plans; destructive actions return a 5s `Ticket` and wait
+5. **Act**: each action goes through `Session::step`/`confirm`. `Session` re-observes the
+   screen and `SafetyGate` judges, issuing a `Permit<T>`; DryRun plans; destructive actions return a 5s `Ticket` and wait
    out `confirm`, re-checking everything. Refusals/staleness feed back into the next turn.
 6. **Overlay (when wired)**: the application feeds `RunEvent`s to
    `OverlayController::apply_run_event`, snapshots to `OverlayController::see`, and receives
-   `UserIntent`s; `OverlayState` updates surfaces through a shared `Hub`.
+   `UserIntent`s; `UiState` updates surfaces through a shared `Hub`.
 7. **Finish**: `done` ends with `RunOutcome::Done`; consecutive stalled turns stop after
    `MAX_CONSECUTIVE_STALLS`; `max_turns` yields `MaxTurns`. Timings append to `history.jsonl`.
 
@@ -102,6 +102,9 @@ flowchart LR
 - **Overlay never acts on the desktop.** "Run Now" only records approval
   (`UserIntent::ApproveCountdown`); `SafetyGate::confirm` still refuses until `ready_at`
   (`Refusal::CountdownRunning`), and Cancel remains live.
+- **Cancel needs the application.** An uncancelled countdown ends in the action running, and
+  only a stop channel interrupts `Session::confirm`. The application must turn
+  `UserIntent::CancelCountdown` into a stop; ignoring it hides the banner but still acts.
 - **Only the user's pen captures the pointer.** `click_through_for()` is false solely while
   `pen_active`; no agent mode captures input, and a run clears the pen. The HUD uses
   `OverlayInput::Regions`, canvases `OverlayInput::None`/`All`. Keys are released while the
@@ -109,9 +112,9 @@ flowchart LR
 - **Overlay state is Rune-free.** `state.rs` holds the reducer; Rune only lives in views/app.
   `Hub` locks with poison recovery so a panic cannot kill Stop/Cancel. State must survive
   calls made before surfaces exist (`Hub::sync` after attach).
-- **Overlay uses `OverlaySpec` (layer-shell)**, not `WindowOptions::overlay`, and drops
-  `exclude_from_capture` as ineffective on Wayland; the app must keep the overlay out of the
-  agent's screenshots itself.
+- **Overlay uses `OverlaySpec` (layer-shell)**, not `WindowOptions::overlay`, and sets
+  `exclude_from_capture`, which has no effect on Wayland; there the app must keep the overlay
+  out of the agent's screenshots itself.
 - **Not verified on a live desktop.** No overlay window has been opened live; layer-shell
   stacking, keyboard focus and click-through are checked only at state/call level and by
   headless PNG renders of the five scenes. `OverlayApp::run` has never run.
