@@ -197,6 +197,9 @@ impl ScreenCapture for Restless {
     fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<bool> {
         self.0.covered(window, at)
     }
+    fn focus(&mut self, window: &WindowIdentity) -> Result<()> {
+        self.0.focus(window)
+    }
     fn capture(&mut self, display: &DisplayRect) -> Result<Frame> {
         if self.2.get() {
             self.1.touch();
@@ -218,4 +221,47 @@ fn input_between_the_yes_and_the_action_still_stops_the_run() {
     let stopped = Refusal::Stopped(StopChannel::PhysicalInput);
     assert_eq!(outcome, Outcome::Refused(stopped));
     assert!(rig.input.0.borrow().is_empty());
+}
+
+#[test]
+fn allowing_after_focus_follows_mouse_restores_the_target_window_and_never_hits_another() {
+    let orig = window();
+    let other = WindowIdentity {
+        address: "0xother".into(),
+        ..orig.clone()
+    };
+
+    // Case 1: focus moved to a sibling tiled window while answering; target is still shown.
+    let mut restored = rig(SafetyGate::drive());
+    let screen = restored.screen.clone();
+    let outcome = delete(&mut restored, &mut || {
+        let mut state = screen.0.borrow_mut();
+        state.restore_window = Some(orig.clone());
+        state.window = Some(other.clone());
+        Some(Answer::Yes(Instant::now() + TOO_SOON))
+    });
+    assert_eq!(outcome, Outcome::Executed);
+    assert_eq!(restored.input.0.borrow().len(), 1);
+    assert_eq!(
+        restored
+            .screen
+            .0
+            .borrow()
+            .window
+            .as_ref()
+            .map(|w| w.address.as_str()),
+        Some(orig.address.as_str())
+    );
+
+    // Case 2: target window is no longer restorable; refuse instead of acting on `other`.
+    let mut gone = rig(SafetyGate::drive());
+    let screen = gone.screen.clone();
+    let outcome = delete(&mut gone, &mut || {
+        let mut state = screen.0.borrow_mut();
+        state.restore_window = None;
+        state.window = Some(other.clone());
+        Some(Answer::Yes(Instant::now() + TOO_SOON))
+    });
+    assert_eq!(outcome, Outcome::Refused(Refusal::Stale(Stale::Window)));
+    assert!(gone.input.0.borrow().is_empty());
 }

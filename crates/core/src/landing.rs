@@ -3,7 +3,7 @@
 
 use crate::action::{AgentAction, Target};
 use crate::coords::GlobalPt;
-use crate::safety::{is_enter, is_space, locate, risky_word};
+use crate::safety::{locate, risky_word};
 use crate::screen_graph::{AxNode, AxTree, ScreenSnapshot};
 use serde::Serialize;
 
@@ -109,7 +109,7 @@ fn kind(node: &AxNode) -> Option<Kind> {
                 Kind::Control
             }
         }
-        "entry" | "password text" | "textbox" | "editbar" => Kind::Field,
+        "entry" | "password text" | "textbox" | "editbar" | "terminal" => Kind::Field,
         _ if node.editable => Kind::Field,
         _ => return None,
     })
@@ -141,6 +141,34 @@ fn is_text(node: &AxNode) -> bool {
     )
 }
 
+/// Known terminal emulators, which expose no focused text-field node over AT-SPI.
+fn is_terminal_class(class: &str) -> bool {
+    matches!(
+        class.to_lowercase().as_str(),
+        "alacritty"
+            | "foot"
+            | "footclient"
+            | "kitty"
+            | "ghostty"
+            | "com.mitchellh.ghostty"
+            | "wezterm"
+            | "org.wezfurlong.wezterm"
+            | "org.gnome.terminal"
+            | "gnome-terminal"
+            | "konsole"
+            | "org.kde.konsole"
+            | "xterm"
+            | "uxterm"
+            | "urxvt"
+            | "st"
+            | "rio"
+            | "tilix"
+            | "terminator"
+            | "xfce4-terminal"
+    )
+}
+
+/// Dialogs and alerts, matching AT-SPI's dialog/alert/chooser roles.
 fn is_dialog(node: &AxNode) -> bool {
     matches!(
         node.role.to_lowercase().as_str(),
@@ -209,7 +237,14 @@ fn read(chain: &[&AxNode], listed: &AxTree) -> Landing {
     let spot = on(top, Kind::Text, text);
     match &spot {
         // Some pages make a button out of a plain box, and only its words give it away.
-        Landing::On(s) if is_text(top) || s.is_label() && risky_word(&s.name).is_some() => spot,
+        Landing::On(s)
+            if is_text(top)
+                || (s.is_label()
+                    && (risky_word(&s.name).is_some()
+                        || (s.dialog && !crate::safety::backs_out(&s.name)))) =>
+        {
+            spot
+        }
         _ => Landing::Unknown(format!("only a {}", top.role)),
     }
 }
@@ -300,6 +335,22 @@ pub(crate) fn resolve(
     };
     let focused = || match now.tree.focused() {
         Some(node) => element(&now.tree, &node.id),
+        None if now.tree.nodes().is_empty()
+            && now
+                .window
+                .as_ref()
+                .is_some_and(|w| is_terminal_class(&w.class)) =>
+        {
+            let class = now.window.as_ref().map_or("", |w| w.class.as_str());
+            Landing::On(Spot {
+                id: None,
+                kind: Kind::Field,
+                role: "terminal".into(),
+                name: class.to_owned(),
+                dialog: false,
+                secret: false,
+            })
+        }
         None => Landing::Unknown("no control has the keyboard".into()),
     };
     match action {
@@ -308,8 +359,7 @@ pub(crate) fn resolve(
         AgentAction::AxInvoke { id, .. } | AgentAction::AxSetValue { id, .. } => {
             vec![element(&now.tree, id)]
         }
-        AgentAction::KeyChord { key, .. } if is_enter(key) || is_space(key) => vec![focused()],
-        AgentAction::TypeText { .. } => vec![focused()],
+        AgentAction::KeyChord { .. } | AgentAction::TypeText { .. } => vec![focused()],
         _ => Vec::new(),
     }
 }

@@ -132,6 +132,14 @@ impl Session {
             Ok(answer) => answer,
             Err(refusal) => return Ok(Outcome::Refused(refusal)),
         };
+        if ticket.ask() == Ask::Yes
+            && self.gate.bound_app().is_none()
+            && let Some(window) = &seen.window
+        {
+            // Under focus-follows-mouse, moving the pointer to Allow can focus a sibling window.
+            // Put focus back only if that exact window is still shown and unobstructed.
+            let _ = self.platform.capture.focus(window);
+        }
         let action = ticket.action().clone();
         self.judge(&action, seen, |gate, ctx| gate.confirm(ticket, answer, ctx))
     }

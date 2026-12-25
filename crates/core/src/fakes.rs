@@ -99,6 +99,8 @@ pub fn snapshot(tiles: &mut TileGrid) -> ScreenSnapshot {
 pub struct ScreenState {
     pub displays: Vec<DisplayRect>,
     pub window: Option<WindowIdentity>,
+    /// Window that `focus` may restore if focus moved away during a question.
+    pub restore_window: Option<WindowIdentity>,
     pub frame: Frame,
 }
 
@@ -110,6 +112,7 @@ impl Default for FakeScreenCapture {
         Self(Rc::new(RefCell::new(ScreenState {
             displays: displays(),
             window: Some(window()),
+            restore_window: None,
             frame: blank_frame(),
         })))
     }
@@ -134,6 +137,18 @@ impl ScreenCapture for FakeScreenCapture {
 
     fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
         Ok(false)
+    }
+
+    fn focus(&mut self, window: &WindowIdentity) -> Result<()> {
+        let mut state = self.0.borrow_mut();
+        if state
+            .restore_window
+            .as_ref()
+            .is_some_and(|w| w.is_same(window))
+        {
+            state.window = Some(window.clone());
+        }
+        Ok(())
     }
 }
 

@@ -36,7 +36,7 @@ fn check(scene: &str, dir: &Path) {
             "Delete account",
             "No answer cancels it.",
             "Don't run",
-            "Allow",
+            "Allow (Super+Alt+Y)",
             "Open Kite",
         ],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
@@ -50,7 +50,7 @@ fn check(scene: &str, dir: &Path) {
             "Delete account",
             "No answer cancels it.",
             "Don't run",
-            "Allow",
+            "Allow (Super+Alt+Y)",
         ],
         // "luna" is typed, so the other models are not shown.
         "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna", "Extra high"],

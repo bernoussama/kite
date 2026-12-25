@@ -71,6 +71,7 @@ struct Client {
 /// Hyprland numbers special workspaces, which open on top of the others, below zero.
 #[derive(Clone, Copy, Default, Deserialize)]
 struct Workspace {
+    #[serde(default)]
     id: i64,
 }
 
@@ -83,22 +84,71 @@ struct Showing {
     special: Workspace,
 }
 
+fn is_shown(c: &Client, monitors: &[Showing]) -> bool {
+    let id = c.workspace.id;
+    c.pinned
+        || monitors
+            .iter()
+            .any(|m| id == m.active.id || (id != 0 && id == m.special.id))
+}
+
+fn is_hypr_address(addr: &str) -> bool {
+    addr.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefocusAction {
+    AlreadyFocused,
+    Refocus,
+    Skip,
+}
+
+/// Only refocus a window that is still mapped, shown on an active workspace, in the same
+/// place, owned by the same pid, and not tucked beneath a newer overlapping floating window.
+fn can_refocus(window: &WindowIdentity, clients: &[Client], monitors: &[Showing]) -> RefocusAction {
+    let Some(ours) = clients
+        .iter()
+        .find(|c| c.address == window.address && c.mapped && !c.hidden && is_shown(c, monitors))
+    else {
+        return RefocusAction::Skip;
+    };
+    let bounds = GlobalRect::new(ours.at[0], ours.at[1], ours.size[0], ours.size[1]);
+    if ours.pid != i64::from(window.process.pid) || bounds != window.bounds {
+        return RefocusAction::Skip;
+    }
+    if ours.focus_order == 0 {
+        return RefocusAction::AlreadyFocused;
+    }
+    let overlap = |a: GlobalRect, b: GlobalRect| {
+        a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+    };
+    let covered_by_newer = clients.iter().any(|c| {
+        c.address != ours.address
+            && c.mapped
+            && !c.hidden
+            && is_shown(c, monitors)
+            && c.focus_order < ours.focus_order
+            && overlap(
+                bounds,
+                GlobalRect::new(c.at[0], c.at[1], c.size[0], c.size[1]),
+            )
+    });
+    if covered_by_newer {
+        return RefocusAction::Skip;
+    }
+    RefocusAction::Refocus
+}
+
 /// Whether a window other than `window` could be above it at a point. Of two floating
 /// windows Hyprland does not say which is on top, so then the answer is yes.
 fn covers(window: &WindowIdentity, clients: &[Client], monitors: &[Showing], at: GlobalPt) -> bool {
-    let shown = |c: &Client| {
-        let id = c.workspace.id;
-        c.pinned
-            || monitors
-                .iter()
-                .any(|m| id == m.active.id || (id != 0 && id == m.special.id))
-    };
     let special = |c: &Client| c.workspace.id < 0;
     let ours = clients.iter().find(|c| c.address == window.address);
     let in_special = ours.is_some_and(special);
     clients
         .iter()
-        .filter(|c| c.mapped && !c.hidden && c.address != window.address && shown(c))
+        .filter(|c| c.mapped && !c.hidden && c.address != window.address && is_shown(c, monitors))
         .filter(|c| c.floating || special(c))
         .filter(|c| c.pinned || special(c) || !in_special)
         .any(|c| GlobalRect::new(c.at[0], c.at[1], c.size[0], c.size[1]).contains(at))
@@ -222,6 +272,53 @@ impl ScreenCapture for WaylandCapture {
             at,
         ))
     }
+
+    fn focus(&mut self, window: &WindowIdentity) -> Result<()> {
+        if !self.hyprctl || !is_hypr_address(&window.address) {
+            return Ok(());
+        }
+        let clients: Vec<Client> = hyprctl("clients")?;
+        let monitors: Vec<Showing> = hyprctl("monitors")?;
+        if can_refocus(window, &clients, &monitors) != RefocusAction::Refocus {
+            return Ok(());
+        }
+        if atspi::process(window.process.pid) != Some(window.process) {
+            return Ok(());
+        }
+        let lua = format!(
+            r#"hl.dsp.focus({{ window = "address:{}" }})"#,
+            window.address
+        );
+        let reply = tool::run(
+            Command::new("hyprctl").args(["dispatch", &lua]),
+            &[],
+            TIMEOUT,
+        );
+        let lua_ok = reply.as_ref().is_ok_and(|out| {
+            let text = String::from_utf8_lossy(out);
+            let trimmed = text.trim();
+            !trimmed.starts_with("error") && !trimmed.starts_with("Invalid")
+        });
+        if !lua_ok {
+            let target = format!("address:{}", window.address);
+            let _ = tool::run(
+                Command::new("hyprctl").args(["dispatch", "focuswindow", &target]),
+                &[],
+                TIMEOUT,
+            );
+        }
+        for _ in 0..10 {
+            if let Ok(clients) = hyprctl::<Vec<Client>>("clients")
+                && clients
+                    .iter()
+                    .any(|c| c.address == window.address && c.focus_order == 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
 }
 
 /// Binary PPM as `grim` writes it: `P6 <width> <height> 255`, then RGB.
@@ -309,5 +406,84 @@ mod tests {
         );
         assert!(parse_ppm(b"P6\n2 1\n255\nabc").is_none());
         assert!(parse_ppm(b"").is_none());
+    }
+
+    #[test]
+    fn hypr_addresses_and_refocus_guards() {
+        assert!(is_hypr_address("0x55ca0aad23c0"));
+        assert!(!is_hypr_address("0x"));
+        assert!(!is_hypr_address("0x123\"});os.execute()"));
+        assert!(!is_hypr_address("55ca"));
+
+        let me = atspi::process(std::process::id()).unwrap();
+        // Hyprland 0.57.2 omits `id` from `specialWorkspace` when no special workspace is active.
+        let monitors: Vec<Showing> = parse(
+            "monitors",
+            br#"[{"activeWorkspace":{"id":1},"specialWorkspace":{"address":"","type":"","name":""}}]"#,
+        )
+        .unwrap();
+        assert_eq!(monitors[0].active.id, 1);
+        assert_eq!(monitors[0].special.id, 0);
+        let client = |addr: &str, ws: i64, order: i64, x: i64, floating: bool| {
+            format!(
+                r#"{{"address":"{addr}","pid":{},"at":[{x},100],"size":[200,200],"title":"",
+                "class":"","mapped":true,"hidden":false,"focusHistoryID":{order},
+                "floating":{floating},"workspace":{{"id":{ws}}}}}"#,
+                me.pid
+            )
+        };
+        let target = WindowIdentity {
+            process: me,
+            address: "0x1".into(),
+            title: String::new(),
+            class: String::new(),
+            bounds: GlobalRect::new(100.0, 100.0, 200.0, 200.0),
+        };
+        let check = |json: String| {
+            let clients: Vec<Client> = parse("clients", json.as_bytes()).unwrap();
+            can_refocus(&target, &clients, &monitors)
+        };
+        // Sibling tiled window focused via follow_mouse -> refocus.
+        assert_eq!(
+            check(format!(
+                "[{},{}]",
+                client("0x1", 1, 1, 100, false),
+                client("0x2", 1, 0, 310, false)
+            )),
+            RefocusAction::Refocus
+        );
+        // Already focused.
+        assert_eq!(
+            check(format!("[{}]", client("0x1", 1, 0, 100, false))),
+            RefocusAction::AlreadyFocused
+        );
+        // Different workspace / closed / moved bounds -> skip.
+        assert_eq!(
+            check(format!("[{}]", client("0x1", 2, 1, 100, false))),
+            RefocusAction::Skip
+        );
+        assert_eq!(check("[]".into()), RefocusAction::Skip);
+        assert_eq!(
+            check(format!("[{}]", client("0x1", 1, 1, 150, false))),
+            RefocusAction::Skip
+        );
+        // Floating target overlapped by a newer focused window -> skip.
+        assert_eq!(
+            check(format!(
+                "[{},{}]",
+                client("0x1", 1, 1, 100, true),
+                client("0x2", 1, 0, 150, true)
+            )),
+            RefocusAction::Skip
+        );
+        // Tiled target overlapped by a newer floating/popup window -> skip.
+        assert_eq!(
+            check(format!(
+                "[{},{}]",
+                client("0x1", 1, 1, 100, false),
+                client("0x2", 1, 0, 150, true)
+            )),
+            RefocusAction::Skip
+        );
     }
 }

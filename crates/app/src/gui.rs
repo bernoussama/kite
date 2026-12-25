@@ -13,7 +13,7 @@ use kite_core::coords::DisplayRect;
 use kite_core::os::{
     Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowQuery,
 };
-use kite_core::safety::Answer;
+use kite_core::safety::{Answer, TOO_SOON};
 use kite_core::screen_graph::{Frame, ProcessRef, WindowIdentity};
 use kite_core::session::Session;
 use kite_overlay::state::HudForm;
@@ -45,8 +45,9 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
     if let Some(package) = args.bundle {
         import(&ui, &displays, &package);
     }
+    let allow_after = Arc::new(Mutex::new(None));
     let kite = Kite {
-        hotkeys: Arc::new(bind_hotkeys(&ui, &config.hotkeys)),
+        hotkeys: Arc::new(bind_hotkeys(&ui, &config.hotkeys, allow_after.clone())),
         ui,
         config,
         path,
@@ -54,6 +55,7 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
         fake: args.fake,
         stop: StopSwitch::default(),
         answer: AnswerBox::default(),
+        allow_after,
         conversation: Conversation::default(),
     };
     thread::spawn(move || kite.serve(intents));
@@ -111,11 +113,24 @@ struct Kite {
     /// The latest run's.
     stop: StopSwitch,
     answer: AnswerBox,
+    allow_after: Arc<Mutex<Option<Instant>>>,
     conversation: Conversation,
 }
 
 impl Kite {
+    fn clear_allow(&self) {
+        *self
+            .allow_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(hotkeys) = self.hotkeys.as_ref() {
+            hotkeys.unbind(Key::Allow);
+        }
+        self.ui.allow_key(None);
+    }
+
     fn begin(&mut self, display: Option<String>) -> Run {
+        self.clear_allow();
         self.stop = StopSwitch::default();
         self.answer = AnswerBox::default();
         Run {
@@ -124,6 +139,7 @@ impl Kite {
             config: self.config.clone(),
             stop: self.stop.clone(),
             answer: self.answer.clone(),
+            allow_after: self.allow_after.clone(),
             display,
             fake: self.fake,
             conversation: self.conversation.clone(),
@@ -140,9 +156,18 @@ impl Kite {
                     let run = self.begin(display);
                     thread::spawn(move || run.perform(request));
                 }
-                UserIntent::Stop | UserIntent::CancelCountdown => self.stop.stop(),
-                UserIntent::AllowAction => self.answer.say(Answer::Yes(Instant::now())),
-                UserIntent::DenyAction => self.answer.say(Answer::No),
+                UserIntent::Stop | UserIntent::CancelCountdown => {
+                    self.clear_allow();
+                    self.stop.stop();
+                }
+                UserIntent::AllowAction => {
+                    self.clear_allow();
+                    self.answer.say(Answer::Yes(Instant::now()));
+                }
+                UserIntent::DenyAction => {
+                    self.clear_allow();
+                    self.answer.say(Answer::No);
+                }
                 UserIntent::Voice(on) => {
                     let _ = voice.send(if on {
                         Listen::Start(self.config.stt.clone(), self.config.microphone.clone())
@@ -226,21 +251,31 @@ enum Key {
     Pen,
     Talk,
     Stop,
+    /// Allow a prompted risky action; bound only while asking.
+    Allow,
     /// Bare Escape, taken from other apps only while the agent works.
     Escape,
 }
 
-fn bind_hotkeys(ui: &OverlayController, config: &HotkeyConfig) -> Option<Hotkeys<Key>> {
+fn bind_hotkeys(
+    ui: &OverlayController,
+    config: &HotkeyConfig,
+    allow_after: Arc<Mutex<Option<Instant>>>,
+) -> Option<Hotkeys<Key>> {
     let keys = [
         (Key::Open, &config.open, "Open or fold Kite"),
         (Key::Pen, &config.pen, "Draw for Kite"),
         (Key::Talk, &config.talk, "Speak to Kite (hold)"),
         (Key::Stop, &config.stop, "Stop Kite"),
     ];
-    let chords = keys.map(|(key, chord, _)| (key, chord.clone()));
+    let mut chords: Vec<(Key, String)> = keys
+        .iter()
+        .map(|(key, chord, _)| (*key, (*chord).clone()))
+        .collect();
+    chords.push((Key::Allow, config.allow.clone()));
     let on_event = {
         let ui = ui.clone();
-        move |key, event| hotkey(&ui, &chords, key, event)
+        move |key, event| hotkey(&ui, &chords, &allow_after, key, event)
     };
     let hotkeys = match Hotkeys::connect(on_event) {
         Ok(hotkeys) => hotkeys,
@@ -258,7 +293,13 @@ fn bind_hotkeys(ui: &OverlayController, config: &HotkeyConfig) -> Option<Hotkeys
     Some(hotkeys)
 }
 
-fn hotkey(ui: &OverlayController, chords: &[(Key, String)], key: Key, event: HotkeyEvent) {
+fn hotkey(
+    ui: &OverlayController,
+    chords: &[(Key, String)],
+    allow_after: &Mutex<Option<Instant>>,
+    key: Key,
+    event: HotkeyEvent,
+) {
     match (key, event) {
         (Key::Open, HotkeyEvent::Pressed) => ui.toggle(),
         (Key::Pen, HotkeyEvent::Pressed) => {
@@ -268,6 +309,25 @@ fn hotkey(ui: &OverlayController, chords: &[(Key, String)], key: Key, event: Hot
         (Key::Talk, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::HoldVoice(true)),
         (Key::Talk, HotkeyEvent::Released) => ui.dispatch(UiMsg::HoldVoice(false)),
         (Key::Stop, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Stop),
+        (Key::Allow, HotkeyEvent::Pressed) => {
+            let ready = allow_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|at| Instant::now() >= at);
+            if ready {
+                ui.dispatch(UiMsg::AllowAction);
+            }
+        }
+        (Key::Allow, HotkeyEvent::Bound) => {
+            let open = allow_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            if open && let Some((_, chord)) = chords.iter().find(|(k, _)| *k == Key::Allow) {
+                ui.allow_key(Some(chord.clone()));
+            }
+        }
+        (Key::Allow, HotkeyEvent::Refused(_)) => ui.allow_key(None),
         (Key::Escape, HotkeyEvent::Pressed) => ui.dispatch(UiMsg::Escape),
         (Key::Escape, HotkeyEvent::Bound) => ui.stop_key("Esc", true),
         // Hyprland never gives plain Escape away. The chord still works.
@@ -302,14 +362,29 @@ struct Run {
     config: BrainConfig,
     stop: StopSwitch,
     answer: AnswerBox,
+    allow_after: Arc<Mutex<Option<Instant>>>,
     display: Option<String>,
     fake: bool,
     conversation: Conversation,
 }
 
+impl Run {
+    fn clear_allow(&self) {
+        *self
+            .allow_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(hotkeys) = self.hotkeys.as_ref() {
+            hotkeys.unbind(Key::Allow);
+        }
+        self.ui.allow_key(None);
+    }
+}
+
 /// Puts the overlay back to idle however the run ends, a panic included.
 impl Drop for Run {
     fn drop(&mut self) {
+        self.clear_allow();
         if let Some(hotkeys) = self.hotkeys.as_ref() {
             hotkeys.unbind(Key::Escape);
             self.ui.stop_key("Esc", false);
@@ -371,6 +446,17 @@ impl Run {
         let report = |event: RunEvent| {
             if matches!(event, RunEvent::ApprovalAsked { .. }) {
                 self.answer.clear();
+                *self
+                    .allow_after
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + TOO_SOON);
+                if let Some(hotkeys) = self.hotkeys.as_ref()
+                    && let Ok(chord) = self.config.hotkeys.allow.parse()
+                {
+                    hotkeys.bind(Key::Allow, chord, "Allow Kite action");
+                }
+            } else {
+                self.clear_allow();
             }
             if let RunEvent::Observed(snapshot) = &event {
                 self.ui.see(snapshot.clone());
@@ -443,6 +529,10 @@ impl ScreenCapture for WithoutKite {
     ) -> OsResult<bool> {
         self.screen.covered(window, at)
     }
+
+    fn focus(&mut self, window: &WindowIdentity) -> OsResult<()> {
+        self.screen.focus(window)
+    }
 }
 
 #[cfg(test)]
@@ -454,7 +544,7 @@ mod tests {
     use kite_core::fakes::{
         self, DELETE, FakeInputInjector, FakeScreenCapture, FakeStopMonitor, SAVE,
     };
-    use kite_core::safety::{COUNTDOWN_SECS, TOO_SOON};
+    use kite_core::safety::COUNTDOWN_SECS;
 
     struct Rig {
         ui: OverlayController,
@@ -492,6 +582,7 @@ mod tests {
             fake: true,
             stop: StopSwitch::default(),
             answer: AnswerBox::default(),
+            allow_after: Arc::new(Mutex::new(None)),
             conversation: Conversation::default(),
         };
         // Before the run exists: this must not reach it.
@@ -598,6 +689,9 @@ mod tests {
         }
         fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> OsResult<bool> {
             self.screen.covered(window, at)
+        }
+        fn focus(&mut self, window: &WindowIdentity) -> OsResult<()> {
+            self.screen.focus(window)
         }
         fn capture(&mut self, display: &DisplayRect) -> OsResult<Frame> {
             if self.ui.read(|ui| ui.hud.countdown.is_some()) {
@@ -720,10 +814,14 @@ mod tests {
 
     #[test]
     fn the_countdown_offers_only_keys_the_compositor_granted() {
-        let (_app, ui, _intents) = OverlayApp::new(&BrainConfig::default(), fakes::displays());
-        let chords = [(Key::Stop, "Super+Alt+Escape".to_owned())];
+        let (_app, ui, intents) = OverlayApp::new(&BrainConfig::default(), fakes::displays());
+        let chords = [
+            (Key::Stop, "Super+Alt+Escape".to_owned()),
+            (Key::Allow, "Super+Alt+Y".to_owned()),
+        ];
+        let allow_after = Mutex::new(None);
         let offered = |key, event| {
-            hotkey(&ui, &chords, key, event);
+            hotkey(&ui, &chords, &allow_after, key, event);
             ui.read(|ui| ui.stop_keys.last().cloned())
         };
         let no = || HotkeyEvent::Refused(String::new());
@@ -733,6 +831,30 @@ mod tests {
         assert_eq!(offered(Key::Escape, HotkeyEvent::Bound), Some("Esc".into()));
         assert_eq!(offered(Key::Escape, no()), chord);
         assert_eq!(offered(Key::Stop, no()), None);
+
+        // Allow hotkey ignores a late Bound event after a prompt closed, displays once bound
+        // during a question, and obeys TOO_SOON before dispatching AllowAction.
+        hotkey(&ui, &chords, &allow_after, Key::Allow, HotkeyEvent::Bound);
+        assert_eq!(ui.read(|ui| ui.allow_key.clone()), None);
+        ui.apply_run_event(&RunEvent::ApprovalAsked {
+            secs: 60,
+            reason: "Delete".into(),
+        });
+        *allow_after.lock().unwrap() = Some(Instant::now() + TOO_SOON);
+        hotkey(&ui, &chords, &allow_after, Key::Allow, HotkeyEvent::Bound);
+        assert_eq!(
+            ui.read(|ui| ui.allow_key.clone()).as_deref(),
+            Some("Super+Alt+Y")
+        );
+        hotkey(&ui, &chords, &allow_after, Key::Allow, HotkeyEvent::Pressed);
+        assert!(intents.try_recv().is_err());
+        assert!(ui.read(|ui| ui.hud.countdown.is_some()));
+
+        *allow_after.lock().unwrap() = Some(Instant::now());
+        hotkey(&ui, &chords, &allow_after, Key::Allow, HotkeyEvent::Pressed);
+        assert_eq!(intents.try_recv(), Ok(UserIntent::AllowAction));
+        hotkey(&ui, &chords, &allow_after, Key::Allow, no());
+        assert_eq!(ui.read(|ui| ui.allow_key.clone()), None);
     }
 
     /// Fails every capture, after checking that Kite is off the screen for it.

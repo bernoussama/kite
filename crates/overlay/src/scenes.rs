@@ -240,6 +240,7 @@ fn countdown(ui: &mut UiState) {
 
 fn approval(ui: &mut UiState) {
     ui.update(UiMsg::SetMode(RunMode::Drive));
+    ui.allow_key = Some("Super+Alt+Y".into());
     ui.apply_run_event(&RunEvent::ApprovalAsked {
         secs: 60,
         reason: "This presses button \"Delete account\".".into(),

@@ -182,7 +182,12 @@ fn talk(s: &HudView, ui: &UiState) -> Option<El> {
         .then(|| said(&hud.heard.words));
     let reply = hud.reply.as_ref().filter(|_| s.reply.up).map(reply);
     let now = match &hud.countdown {
-        Some(banner) => Some(countdown(banner, ui.stop_keys.last(), s.approve_ready)),
+        Some(banner) => Some(countdown(
+            banner,
+            ui.stop_keys.last(),
+            ui.allow_key.as_ref(),
+            s.approve_ready,
+        )),
         None => hud.running.then(|| step(&hud.status)),
     };
     // During a run the reply is still the one to the request before.
@@ -325,7 +330,12 @@ fn bar(s: &HudView, ui: &UiState) -> El {
     }
     if let Some(banner) = &hud.countdown {
         extras.push((
-            countdown(banner, ui.stop_keys.last(), s.approve_ready),
+            countdown(
+                banner,
+                ui.stop_keys.last(),
+                ui.allow_key.as_ref(),
+                s.approve_ready,
+            ),
             "countdown-rule",
         ));
     }
@@ -550,7 +560,12 @@ fn ink_row(hud: &HudState, strokes: usize, marks: usize) -> El {
     tools
 }
 
-fn countdown(banner: &CountdownBanner, stop_key: Option<&String>, approve_ready: bool) -> El {
+fn countdown(
+    banner: &CountdownBanner,
+    stop_key: Option<&String>,
+    allow_key: Option<&String>,
+    approve_ready: bool,
+) -> El {
     let (title, hint, buttons) = match banner.kind {
         PromptKind::Countdown { input_stops } => {
             let cancel = stop_key.map_or("Cancel".into(), |key| format!("Cancel ({key})"));
@@ -567,6 +582,7 @@ fn countdown(banner: &CountdownBanner, stop_key: Option<&String>, approve_ready:
             (title, hint, buttons)
         }
         PromptKind::Approval => {
+            let allow = allow_key.map_or("Allow".into(), |key| format!("Allow ({key})"));
             let title = match banner.secs_left {
                 0 => "Not approved".to_owned(),
                 n => format!("Allow this? ({n}s)"),
@@ -581,7 +597,7 @@ fn countdown(banner: &CountdownBanner, stop_key: Option<&String>, approve_ready:
                 .child(
                     theme::button(
                         "approval-yes",
-                        "Allow",
+                        allow,
                         Weight::Plain,
                         approve_ready && banner.secs_left > 0,
                     )

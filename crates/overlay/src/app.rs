@@ -287,6 +287,11 @@ impl OverlayController {
         });
     }
 
+    /// Name the global key that allows the open approval prompt, if the compositor bound it.
+    pub fn allow_key(&self, name: Option<String>) {
+        self.hub.change(|ui| ui.allow_key = name);
+    }
+
     pub fn note(&self, text: impl Into<String>) {
         self.hub.change(|ui| ui.set_status(Tone::Normal, text));
     }

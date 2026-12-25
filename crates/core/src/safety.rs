@@ -487,24 +487,52 @@ impl SafetyGate {
                 press(&first).worst(verb.unwrap_or(harmless))
             }
             AgentAction::AxSetValue { value, .. } => match &first {
+                Landing::Unknown(why) => {
+                    Risk::Unknown(format!("Kite cannot tell what this is: {why}"))
+                }
                 Landing::On(spot) if spot.secret => secret(),
                 Landing::On(spot) if risky_word(&spot.name).is_some() => {
                     Risk::Unknown(format!("This fills in {spot}"))
                 }
-                _ => text(value),
+                Landing::On(spot)
+                    if spot.kind != Kind::Field
+                        && !matches!(
+                            spot.role.to_lowercase().as_str(),
+                            "slider" | "spin button"
+                        ) =>
+                {
+                    Risk::Unknown(format!("This sets the value of {spot}, not a field"))
+                }
+                Landing::On(_) => text(value),
             },
             AgentAction::TypeText { text: new } => {
                 if matches!(&first, Landing::On(spot) if spot.secret) {
                     return secret();
                 }
+                // Typing ordinary characters outside a text field or terminal can trigger
+                // single-key shortcuts (e.g. `#` deletes, `e` archives in web mail).
+                let outside =
+                    if !new.is_empty() && !new.chars().all(|c| matches!(c, ' ' | '\n' | '\r')) {
+                        match &first {
+                            Landing::On(spot) if spot.kind == Kind::Field => Risk::Harmless,
+                            Landing::On(spot) => {
+                                Risk::Unknown(format!("Typing goes to {spot}, not a text field"))
+                            }
+                            Landing::Unknown(why) => {
+                                Risk::Unknown(format!("Kite cannot tell what has focus: {why}"))
+                            }
+                        }
+                    } else {
+                        Risk::Harmless
+                    };
                 // On a focused button, a space presses it.
                 let pressed = match &first {
-                    Landing::On(spot) if spot.kind == Kind::Field => harmless,
+                    Landing::On(spot) if spot.kind == Kind::Field => Risk::Harmless,
                     Landing::On(_) if new.contains(' ') => press(&first),
                     Landing::Unknown(_) if !new.is_empty() && new.trim().is_empty() => {
                         press(&first)
                     }
-                    _ => harmless,
+                    _ => Risk::Harmless,
                 };
                 // Whatever comes after a Tab or an Enter goes to a control nobody looked at.
                 let blind = Risk::Unknown("This types on after Tab or Enter".into());
@@ -519,7 +547,7 @@ impl SafetyGate {
                 } else {
                     Risk::Harmless
                 };
-                typed.worst(pressed).worst(tabbed)
+                typed.worst(pressed).worst(tabbed).worst(outside)
             }
             AgentAction::KeyChord { mods, key } => {
                 if let Some(why) = destructive_chord(mods, key) {
@@ -533,8 +561,23 @@ impl SafetyGate {
                     enter(&first, &self.typed)
                 } else if is_space(key) {
                     press(&first)
-                } else {
+                } else if is_navigation(key)
+                    || is_function_key(key)
+                    || mods.contains(&Modifier::Ctrl)
+                    || mods.contains(&Modifier::Alt)
+                {
                     harmless
+                } else {
+                    match &first {
+                        Landing::On(spot) if spot.secret => secret(),
+                        Landing::On(spot) if spot.kind == Kind::Field => harmless,
+                        Landing::On(spot) => Risk::Unknown(format!(
+                            "Pressing {key:?} on {spot} may trigger a shortcut"
+                        )),
+                        Landing::Unknown(why) => {
+                            Risk::Unknown(format!("Kite cannot tell what has focus: {why}"))
+                        }
+                    }
                 }
             }
             AgentAction::Scroll { .. }
@@ -624,6 +667,37 @@ fn secret() -> Risk {
     Risk::Risky("This is a password or secret field".into())
 }
 
+/// Controls inside a dialog that only choose or adjust an option rather than answering it.
+fn is_dialog_choice(spot: &Spot) -> bool {
+    matches!(
+        spot.role.to_lowercase().as_str(),
+        "check box"
+            | "radio button"
+            | "switch"
+            | "page tab"
+            | "combo box"
+            | "slider"
+            | "spin button"
+            | "list item"
+            | "tree item"
+            | "table cell"
+            | "table column header"
+            | "table row header"
+            | "column header"
+            | "row header"
+            | "check menu item"
+            | "radio menu item"
+    )
+}
+
+/// Controls whose label names the action they perform regardless of length.
+fn is_action_control(spot: &Spot) -> bool {
+    matches!(
+        spot.role.to_lowercase().as_str(),
+        "link" | "menu item" | "check menu item" | "radio menu item" | "tearoff menu item"
+    )
+}
+
 /// What pressing a spot could do.
 pub(crate) fn press(on: &Landing) -> Risk {
     let spot = match on {
@@ -632,21 +706,30 @@ pub(crate) fn press(on: &Landing) -> Risk {
             return Risk::Unknown(format!("Kite cannot tell what this is: {why}"));
         }
     };
-    // Whatever long text says, pressing it does something else.
-    let word = (spot.kind == Kind::Button || spot.is_label())
+    if spot.secret {
+        return secret();
+    }
+    if spot.kind == Kind::Field {
+        return Risk::Harmless;
+    }
+    let answers_dialog = spot.dialog
+        && !backs_out(&spot.name)
+        && match spot.kind {
+            Kind::Button => true,
+            Kind::Control => !is_dialog_choice(spot) && spot.is_label(),
+            Kind::Text => spot.is_label(),
+            Kind::Field => false,
+        };
+    if answers_dialog {
+        return Risk::Risky(format!("This answers a dialog with {spot}"));
+    }
+    // Buttons, links and menu items are judged by their label even when longer than 6 words.
+    let word = (spot.kind == Kind::Button || is_action_control(spot) || spot.is_label())
         .then(|| risky_word(&spot.name))
         .flatten();
-    match spot.kind {
-        _ if spot.secret => secret(),
-        // Puts the cursor there.
-        Kind::Field => Risk::Harmless,
-        Kind::Button if spot.dialog && !backs_out(&spot.name) => {
-            Risk::Risky(format!("This answers a dialog with {spot}"))
-        }
-        _ => word.map_or(Risk::Harmless, |_| {
-            Risk::Risky(format!("This presses {spot}"))
-        }),
-    }
+    word.map_or(Risk::Harmless, |_| {
+        Risk::Risky(format!("This presses {spot}"))
+    })
 }
 
 /// What Enter could do in or on a spot, with `line` typed before it.
@@ -671,10 +754,41 @@ fn enter(on: &Landing, line: &str) -> Risk {
             _ => unsure("Enter may do more than search in"),
         };
     }
-    if risky_word(&field.name).is_some() || command_word(line).is_some() {
+    if risky_word(&field.name).is_some()
+        || is_sending_field(&field.name)
+        || command_word(line).is_some()
+    {
         return Risk::Risky(format!("Enter may send {field}"));
     }
     unsure("Enter may send")
+}
+
+/// Fields where Enter commonly posts or sends a message right away.
+fn is_sending_field(name: &str) -> bool {
+    const WORDS: [&str; 12] = [
+        "message", "messages", "chat", "compose", "mail", "dm", "dms", "say", "whisper", "caption",
+        "feedback", "review",
+    ];
+    if find_word(name, &WORDS).is_some() {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    tokens.windows(2).any(|w| {
+        matches!(
+            w,
+            ["new", "email"]
+                | ["write", "email"]
+                | ["write", "to"]
+                | ["reply", "to"]
+                | ["whats", "happening"]
+        )
+    }) || tokens
+        .windows(3)
+        .any(|w| matches!(w, ["what", "s", "happening"] | ["what", "is", "happening"]))
 }
 
 /// A field that only looks something up or goes there.
@@ -685,7 +799,7 @@ fn is_search(name: &str) -> bool {
 }
 
 /// The whole label of a dialog button that leaves everything as it was.
-fn backs_out(label: &str) -> bool {
+pub(crate) fn backs_out(label: &str) -> bool {
     const LABELS: [&str; 14] = [
         "cancel",
         "close",
@@ -728,27 +842,69 @@ fn command_word(text: &str) -> Option<&'static str> {
 /// A word on something to press that says it posts, sends, deletes or pays.
 pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
     #[rustfmt::skip]
-    const WORDS: [&str; 41] = [
+    const WORDS: [&str; 74] = [
         // Deletes or undoes.
-        "delete", "remove", "erase", "trash", "discard", "destroy", "wipe", "uninstall",
-        "drop", "rm", "reset", "overwrite", "revoke", "deactivate", "sudo",
-        // Others see it.
+        "delete", "remove", "erase", "trash", "bin", "recycle", "empty", "purge", "shred",
+        "discard", "destroy", "wipe", "uninstall", "archive", "drop", "rm", "reset", "overwrite",
+        "revoke", "deactivate", "suspend", "terminate", "reboot", "shutdown", "sudo",
+        // Others see it or it affects an account/access.
         "send", "post", "publish", "reply", "repost", "retweet", "tweet", "comment", "share",
-        "submit", "invite", "merge", "deploy", "unsubscribe", "subscribe",
-        // Costs money.
-        "pay", "buy", "purchase", "checkout", "order", "donate", "transfer", "withdraw", "bid",
+        "submit", "invite", "merge", "deploy", "unsubscribe", "subscribe", "unfollow", "ban",
+        "block", "signout", "logout", "logoff", "disconnect", "unlink",
+        // Costs money or commits a plan/booking.
+        "pay", "buy", "purchase", "checkout", "order", "book", "reserve", "rent", "hire",
+        "enroll", "invest", "pledge", "tip", "refund", "charge", "spend", "redeem", "upgrade",
+        "downgrade", "renew", "donate", "transfer", "withdraw", "bid",
         // Whatever it is, this is the last step.
         "confirm", "approve",
     ];
-    let phrase = || {
-        let words = label.to_lowercase();
-        let words: Vec<_> = words.split(|c: char| !c.is_alphanumeric()).collect();
-        words
-            .windows(2)
-            .any(|w| w == ["check", "out"])
-            .then_some("check out")
-    };
-    find_word(label, &WORDS).or_else(phrase)
+    let lower = label.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if let Some(word) = find_word(label, &WORDS) {
+        return Some(word);
+    }
+    if tokens.windows(2).any(|w| {
+        matches!(
+            w,
+            ["check", "out"]
+                | ["sign", "out"]
+                | ["log", "out"]
+                | ["log", "off"]
+                | ["sign", "off"]
+                | ["opt", "out"]
+                | ["power", "off"]
+                | ["shut", "down"]
+                | ["factory", "reset"]
+                | ["end", "session"]
+                | ["close", "account"]
+                | ["switch", "account"]
+                | ["report", "spam"]
+                | ["report", "abuse"]
+                | ["mark", "spam"]
+        )
+    }) {
+        return Some("phrase");
+    }
+    // "Clear" is risky except when clearing an input/filter ("Clear search", "Clear filter").
+    let safe_clear_targets = [
+        "search",
+        "filter",
+        "query",
+        "input",
+        "field",
+        "selection",
+        "text",
+    ];
+    let risky_clear = tokens.iter().enumerate().any(|(i, w)| {
+        *w == "clear"
+            && !tokens
+                .get(i + 1)
+                .is_some_and(|next| safe_clear_targets.contains(next))
+    });
+    risky_clear.then_some("clear")
 }
 
 const NEWLINES: [char; 2] = ['\n', '\r'];
@@ -759,6 +915,46 @@ pub(crate) fn is_enter(key: &str) -> bool {
 
 pub(crate) fn is_space(key: &str) -> bool {
     [" ", "space", "kp_space"].contains(&key.to_lowercase().as_str())
+}
+
+fn is_navigation(key: &str) -> bool {
+    matches!(
+        key.to_lowercase().as_str(),
+        "tab"
+            | "iso_left_tab"
+            | "kp_tab"
+            | "escape"
+            | "esc"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "kp_up"
+            | "kp_down"
+            | "kp_left"
+            | "kp_right"
+            | "home"
+            | "end"
+            | "kp_home"
+            | "kp_end"
+            | "page_up"
+            | "page_down"
+            | "prior"
+            | "next"
+            | "pageup"
+            | "pagedown"
+            | "kp_page_up"
+            | "kp_page_down"
+            | "kp_prior"
+            | "kp_next"
+    )
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.to_lowercase()
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
 }
 
 fn destructive_chord(mods: &[Modifier], key: &str) -> Option<String> {
@@ -1306,16 +1502,331 @@ mod tests {
             assert_eq!(button(name), None, "{name}");
         }
         assert_eq!(button(""), Some(Ask::Countdown));
-        let link = page(&[
+        let story = page(&[
             ("document web", "News", None, WINDOW),
             (
-                "link",
+                "static",
                 "Why nobody wants to pay for a share of the moon",
                 Some(0),
                 [10.0, 10.0, 200.0, 40.0],
             ),
         ]);
-        assert_eq!(risk(&link, &click("a1")), None);
+        assert_eq!(risk(&story, &click("a1")), None);
+    }
+
+    #[test]
+    fn review_items_1_through_5_table() {
+        let spot = |role: &str, name: &str, kind: Kind, dialog: bool| {
+            Landing::On(Spot {
+                id: Some("a1".into()),
+                kind,
+                role: role.into(),
+                name: name.into(),
+                dialog,
+                secret: false,
+            })
+        };
+        let unknown = Landing::Unknown("nothing has focus".into());
+        let set_val = |v: &str| AgentAction::AxSetValue {
+            id: "a1".into(),
+            value: v.into(),
+        };
+        let cases: &[(&str, AgentAction, Landing, Option<Ask>)] = &[
+            // 1. Typing / plain keys outside a field or terminal are at least Unknown.
+            (
+                "type # unknown",
+                typed("#"),
+                unknown.clone(),
+                Some(Ask::Countdown),
+            ),
+            (
+                "type hello unknown",
+                typed("hello world"),
+                unknown.clone(),
+                Some(Ask::Countdown),
+            ),
+            (
+                "type e on link",
+                typed("e"),
+                spot("link", "Home", Kind::Control, false),
+                Some(Ask::Countdown),
+            ),
+            (
+                "key # unknown",
+                chord(&[], "#"),
+                unknown.clone(),
+                Some(Ask::Countdown),
+            ),
+            (
+                "key e unknown",
+                chord(&[], "e"),
+                unknown.clone(),
+                Some(Ask::Countdown),
+            ),
+            (
+                "key e on link",
+                chord(&[], "e"),
+                spot("link", "Home", Kind::Control, false),
+                Some(Ask::Countdown),
+            ),
+            (
+                "shift+e on link",
+                chord(&[Modifier::Shift], "e"),
+                spot("link", "Home", Kind::Control, false),
+                Some(Ask::Countdown),
+            ),
+            (
+                "type e in field",
+                typed("e"),
+                spot("entry", "Email", Kind::Field, false),
+                None,
+            ),
+            (
+                "key e in terminal",
+                chord(&[], "e"),
+                spot("terminal", "foot", Kind::Field, false),
+                None,
+            ),
+            (
+                "type e in terminal",
+                typed("ls"),
+                spot("terminal", "foot", Kind::Field, false),
+                None,
+            ),
+            ("nav Tab unknown", chord(&[], "Tab"), unknown.clone(), None),
+            (
+                "nav Down on link",
+                chord(&[], "Down"),
+                spot("link", "Home", Kind::Control, false),
+                None,
+            ),
+            (
+                "nav Escape unknown",
+                chord(&[], "Escape"),
+                unknown.clone(),
+                None,
+            ),
+            (
+                "nav Page_Down unknown",
+                chord(&[], "Page_Down"),
+                unknown.clone(),
+                None,
+            ),
+            (
+                "ctrl+c on link",
+                chord(&[Modifier::Ctrl], "c"),
+                spot("link", "Home", Kind::Control, false),
+                None,
+            ),
+            // 2. Enter in message/chat/compose/mail boxes requires a yes.
+            (
+                "enter in Message #general",
+                chord(&[], "Return"),
+                spot("entry", "Message #general", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "newline in Message #general",
+                typed("hi\n"),
+                spot("entry", "Message #general", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in Type a message",
+                chord(&[], "Return"),
+                spot("textbox", "Type a message", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in Chat with Sam",
+                chord(&[], "Return"),
+                spot("entry", "Chat with Sam", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in Compose",
+                chord(&[], "Return"),
+                spot("textbox", "Compose", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in New email",
+                chord(&[], "Return"),
+                spot("textbox", "New email", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in Mail",
+                chord(&[], "Return"),
+                spot("entry", "Mail", Kind::Field, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "enter in generic field",
+                chord(&[], "Return"),
+                spot("entry", "Notes", Kind::Field, false),
+                Some(Ask::Countdown),
+            ),
+            (
+                "enter in Search messages",
+                chord(&[], "Return"),
+                spot("entry", "Search messages", Kind::Field, false),
+                None,
+            ),
+            // 3. ax_set_value on Unknown (or non-field) is Unknown.
+            (
+                "ax_set_value unknown",
+                set_val("hi"),
+                unknown.clone(),
+                Some(Ask::Countdown),
+            ),
+            (
+                "ax_set_value non-field",
+                set_val("hi"),
+                spot("button", "Save", Kind::Button, false),
+                Some(Ask::Countdown),
+            ),
+            (
+                "ax_set_value field",
+                set_val("hi"),
+                spot("entry", "Notes", Kind::Field, false),
+                None,
+            ),
+            // 4. Dialog rule applies to links and plain boxes, not just buttons; choices stay harmless.
+            (
+                "dialog OK link",
+                click("a1"),
+                spot("link", "OK", Kind::Control, true),
+                Some(Ask::Yes),
+            ),
+            (
+                "dialog Yes plain box",
+                click("a1"),
+                spot("section", "Yes", Kind::Text, true),
+                Some(Ask::Yes),
+            ),
+            (
+                "dialog Cancel link",
+                click("a1"),
+                spot("link", "Cancel", Kind::Control, true),
+                None,
+            ),
+            (
+                "dialog checkbox",
+                click("a1"),
+                spot("check box", "Remember", Kind::Control, true),
+                None,
+            ),
+            (
+                "dialog tab",
+                click("a1"),
+                spot("page tab", "General", Kind::Control, true),
+                None,
+            ),
+            (
+                "dialog field",
+                click("a1"),
+                spot("entry", "Title", Kind::Field, true),
+                None,
+            ),
+            // 5. Missed risky words + long links/menu items containing risky words.
+            (
+                "button Empty",
+                click("a1"),
+                spot("button", "Empty", Kind::Button, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "button Clear all",
+                click("a1"),
+                spot("button", "Clear all", Kind::Button, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "button Clear",
+                click("a1"),
+                spot("button", "Clear", Kind::Button, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "button Clear search",
+                click("a1"),
+                spot("button", "Clear search", Kind::Button, false),
+                None,
+            ),
+            (
+                "menu Move to Bin",
+                click("a1"),
+                spot("menu item", "Move to Bin", Kind::Control, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "button Book",
+                click("a1"),
+                spot("button", "Book", Kind::Button, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "button Upgrade",
+                click("a1"),
+                spot("button", "Upgrade", Kind::Button, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "menu Sign out",
+                click("a1"),
+                spot("menu item", "Sign out", Kind::Control, false),
+                Some(Ask::Yes),
+            ),
+            (
+                "long link delete",
+                click("a1"),
+                spot(
+                    "link",
+                    "Click here if you want to permanently delete this item",
+                    Kind::Control,
+                    false,
+                ),
+                Some(Ask::Yes),
+            ),
+            (
+                "long menu item delete",
+                click("a1"),
+                spot(
+                    "menu item",
+                    "Please delete the selected message from this folder",
+                    Kind::Control,
+                    false,
+                ),
+                Some(Ask::Yes),
+            ),
+        ];
+        for (label, action, landing, expected) in cases {
+            let gate = SafetyGate::drive();
+            let got = gate
+                .risk(action, std::slice::from_ref(landing))
+                .question()
+                .map(|(ask, _)| ask);
+            assert_eq!(got, *expected, "{label}");
+        }
+        // Terminal class with empty AT-SPI tree resolves as Field via landing::resolve.
+        let mut world = World::new();
+        world.now.tree = AxTree::default();
+        world.now.window.as_mut().unwrap().class = "Alacritty".into();
+        let resolved = landing::resolve(
+            &chord(&[], "e"),
+            &world.now,
+            &world.now,
+            |_| Ok(AxTree::default()),
+            || true,
+        );
+        assert!(matches!(resolved.as_slice(), [Landing::On(s)] if s.kind == Kind::Field));
+        // Plain section box inside a dialog labeled "OK" resolves to Spot { Text, dialog: true }.
+        let ok_box = page(&[
+            ("dialog", "Confirm", None, [0.0, 0.0, 400.0, 200.0]),
+            ("section", "OK", Some(0), [200.0, 140.0, 80.0, 30.0]),
+        ]);
+        assert_eq!(risk(&ok_box, &click("a1")), Some(Ask::Yes));
     }
 
     #[test]

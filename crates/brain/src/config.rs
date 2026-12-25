@@ -262,6 +262,8 @@ pub struct HotkeyConfig {
     /// Hold to speak.
     pub talk: String,
     pub stop: String,
+    /// Allow a prompted risky action (bound only while asking).
+    pub allow: String,
 }
 
 impl Default for HotkeyConfig {
@@ -271,6 +273,7 @@ impl Default for HotkeyConfig {
             pen: "Super+Alt+P".into(),
             talk: "Super+Alt+V".into(),
             stop: "Super+Alt+Escape".into(),
+            allow: "Super+Alt+Y".into(),
         }
     }
 }
