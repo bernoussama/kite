@@ -1,12 +1,13 @@
 //! The floating command bar, its folded orb, and the destructive-action countdown.
 
 use crate::state::{
-    CountdownBanner, HudForm, HudState, LogEntry, Reply, Tone, UiMsg, UiState, Voice,
+    CountdownBanner, HudForm, HudState, LogEntry, PromptKind, Reply, Tone, UiMsg, UiState, Voice,
 };
 use crate::theme::{self, ACCENT, DANGER, FIELD, LINE, MUTED, PANEL, TEXT, Weight};
 use crate::{Hub, lock};
 use kite_brain::config::Position;
 use kite_core::action::RunMode;
+use kite_core::safety::TOO_SOON;
 use rune::{
     Color, Cx, El, FileDialogOptions, Icon, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon,
     row, text, text_input,
@@ -34,8 +35,9 @@ const MODES: [(RunMode, &str, &str); 4] = [
 pub struct HudView {
     hub: Hub,
     prompt: TextEdit,
-    /// The countdown on screen: its id, when it appeared and how long it runs.
+    /// The countdown or approval prompt on screen: its id, when it appeared and how long it runs.
     countdown: Option<(u64, f64, u64)>,
+    approve_ready: bool,
     heard: Timed,
     reply: Timed,
 }
@@ -76,6 +78,7 @@ impl HudView {
             hub,
             prompt,
             countdown: None,
+            approve_ready: false,
             heard: Timed::default(),
             reply: Timed::default(),
         }
@@ -91,7 +94,11 @@ pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
     let (prompt, banner, heard, reply) = {
         let ui = lock(&s.hub.ui);
         let stale = (ui.hud.prompt != s.prompt.text).then(|| ui.hud.prompt.clone());
-        let banner = ui.hud.countdown.as_ref().map(|b| (b.id, b.secs_left));
+        let banner = ui
+            .hud
+            .countdown
+            .as_ref()
+            .map(|b| (b.id, b.kind, b.secs_left));
         let heard = Some(ui.hud.heard.id).filter(|id| *id > 0);
         let reply = ui.hud.reply.as_ref();
         let reply = reply.map(|r| (r.id, reading_secs(&r.text)));
@@ -105,8 +112,11 @@ pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
     if let Some(prompt) = prompt {
         s.prompt = TextEdit::new(prompt);
     }
-    let Some((id, secs_left)) = banner else {
+    let Some((id, kind, secs_left)) = banner else {
         s.countdown = None;
+        if std::mem::replace(&mut s.approve_ready, false) {
+            changed = true;
+        }
         return changed;
     };
     let (_, since, total) = *s.countdown.insert(match s.countdown {
@@ -119,8 +129,21 @@ pub fn poll(s: &mut HudView, clock: f64, tx: &mut Tx) -> bool {
         s.send(UiMsg::CountdownTick { secs_left: left });
         changed = true;
     }
-    if left > 0 {
-        tx.wake_after(Duration::from_secs_f64(1.0 - elapsed.fract()));
+    let too_soon = TOO_SOON.as_secs_f64();
+    let ready = kind == PromptKind::Approval && elapsed >= too_soon;
+    if s.approve_ready != ready {
+        s.approve_ready = ready;
+        changed = true;
+    }
+    let mut wake: Option<f64> = (left > 0).then(|| 1.0 - elapsed.fract());
+    if kind == PromptKind::Approval && !ready {
+        let unlock = (too_soon - elapsed).max(0.0);
+        wake = Some(wake.map_or(unlock, |w| w.min(unlock)));
+    }
+    if let Some(wait) = wake
+        && wait > 0.0
+    {
+        tx.wake_after(Duration::from_secs_f64(wait));
     }
     changed
 }
@@ -159,7 +182,7 @@ fn talk(s: &HudView, ui: &UiState) -> Option<El> {
         .then(|| said(&hud.heard.words));
     let reply = hud.reply.as_ref().filter(|_| s.reply.up).map(reply);
     let now = match &hud.countdown {
-        Some(banner) => Some(countdown(banner, ui.stop_keys.last())),
+        Some(banner) => Some(countdown(banner, ui.stop_keys.last(), s.approve_ready)),
         None => hud.running.then(|| step(&hud.status)),
     };
     // During a run the reply is still the one to the request before.
@@ -301,7 +324,10 @@ fn bar(s: &HudView, ui: &UiState) -> El {
         extras.push((said(&hud.heard.words).w_full().px(4.0), "heard-rule"));
     }
     if let Some(banner) = &hud.countdown {
-        extras.push((countdown(banner, ui.stop_keys.last()), "countdown-rule"));
+        extras.push((
+            countdown(banner, ui.stop_keys.last(), s.approve_ready),
+            "countdown-rule",
+        ));
     }
     if hud.pen_active || strokes > 0 || (marks > 0 && !hud.running) {
         extras.push((ink_row(hud, strokes, marks).key("ink-row"), "ink-rule"));
@@ -524,47 +550,71 @@ fn ink_row(hud: &HudState, strokes: usize, marks: usize) -> El {
     tools
 }
 
-fn countdown(banner: &CountdownBanner, stop_key: Option<&String>) -> El {
-    let cancel = stop_key.map_or("Cancel".into(), |key| format!("Cancel ({key})"));
-    let title = match (banner.secs_left, banner.approved) {
-        (0, _) => "Running now".to_owned(),
-        (n, true) => format!("Approved. Running in {n}"),
-        (n, false) => format!("Running in {n}"),
+fn countdown(banner: &CountdownBanner, stop_key: Option<&String>, approve_ready: bool) -> El {
+    let (title, hint, buttons) = match banner.kind {
+        PromptKind::Countdown { input_stops } => {
+            let cancel = stop_key.map_or("Cancel".into(), |key| format!("Cancel ({key})"));
+            let title = match banner.secs_left {
+                0 => "Running now".to_owned(),
+                n => format!("Running in {n}"),
+            };
+            let hint = input_stops.then_some("Move the mouse or press any key to stop.");
+            let buttons = row().gap(8.0).child(
+                theme::button("countdown-cancel", cancel, Weight::Primary, true)
+                    .hit()
+                    .on_press(|s: &mut HudView| s.send(UiMsg::CancelCountdown)),
+            );
+            (title, hint, buttons)
+        }
+        PromptKind::Approval => {
+            let title = match banner.secs_left {
+                0 => "Not approved".to_owned(),
+                n => format!("Allow this? ({n}s)"),
+            };
+            let buttons = row()
+                .gap(8.0)
+                .child(
+                    theme::button("approval-no", "Don't run", Weight::Primary, true)
+                        .hit()
+                        .on_press(|s: &mut HudView| s.send(UiMsg::DenyAction)),
+                )
+                .child(
+                    theme::button(
+                        "approval-yes",
+                        "Allow",
+                        Weight::Plain,
+                        approve_ready && banner.secs_left > 0,
+                    )
+                    .hit()
+                    .on_press(|s: &mut HudView| s.send(UiMsg::AllowAction)),
+                );
+            (title, Some("No answer cancels it."), buttons)
+        }
     };
-    let buttons = row()
-        .gap(8.0)
+    let mut details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .px(4.0)
+        .child(text(title.clone()).font(theme::HEADING).color(DANGER))
         .child(
-            theme::button("countdown-cancel", cancel, Weight::Primary, true)
-                .hit()
-                .on_press(|s: &mut HudView| s.send(UiMsg::CancelCountdown)),
-        )
-        .child(
-            theme::button("countdown-run", "Run Now", Weight::Plain, !banner.approved)
-                .hit()
-                .on_press(|s: &mut HudView| s.send(UiMsg::RunNow)),
+            text(banner.reason.clone())
+                .font(theme::BODY)
+                .color(TEXT)
+                .max_lines(4),
         );
+    if let Some(hint) = hint {
+        details = details.child(text(hint).font(theme::SMALL).color(MUTED));
+    }
     row()
         .key("countdown")
         .role("alertdialog")
-        .label(title.clone())
+        .label(title)
         .live_region(LiveRegion::Assertive)
         .w_full()
         .gap(12.0)
         .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .px(4.0)
-                .child(text(title).font(theme::HEADING).color(DANGER))
-                .child(
-                    text(banner.reason.clone())
-                        .font(theme::BODY)
-                        .color(TEXT)
-                        .max_lines(4),
-                ),
-        )
+        .child(details)
         .child(buttons)
 }
 
@@ -588,11 +638,21 @@ mod tests {
         (hub, intents, rt)
     }
 
-    fn start_countdown(hub: &Hub) {
+    fn start_countdown(hub: &Hub, input_stops: bool) {
         hub.change(|ui| {
             ui.apply_run_event(&RunEvent::CountdownStarted {
                 secs: 5,
                 reason: "Click".into(),
+                input_stops,
+            });
+        });
+    }
+
+    fn start_approval(hub: &Hub) {
+        hub.change(|ui| {
+            ui.apply_run_event(&RunEvent::ApprovalAsked {
+                secs: 60,
+                reason: "Delete".into(),
             });
         });
     }
@@ -607,26 +667,50 @@ mod tests {
     }
 
     #[test]
-    fn a_countdown_ticks_and_run_now_approves_without_skipping_it() {
+    fn a_countdown_ticks_shows_input_hint_only_when_armed_and_cancels() {
         let (hub, intents, mut rt) = hud();
-        start_countdown(&hub);
+        start_countdown(&hub, false);
         frame(&mut rt, 0.0);
         assert_eq!(secs_left(&hub), Some(5));
+        assert!(rt.find("countdown-run").is_none());
+        let tree = rt.a11y_json();
+        assert!(!tree.contains("Move the mouse or press any key to stop."));
         frame(&mut rt, 2.5);
         assert_eq!(secs_left(&hub), Some(3));
 
-        rt.click("countdown-run");
-        frame(&mut rt, 0.1);
-        assert_eq!(intents.try_recv(), Ok(UserIntent::ApproveCountdown));
-        assert_eq!(secs_left(&hub), Some(3));
-
-        // A second countdown starts its own clock.
-        start_countdown(&hub);
+        // A second countdown starts its own clock and shows the hint when armed.
+        start_countdown(&hub, true);
         frame(&mut rt, 0.0);
         assert_eq!(secs_left(&hub), Some(5));
+        let tree = rt.a11y_json();
+        assert!(tree.contains("Move the mouse or press any key to stop."));
         rt.click("countdown-cancel");
         frame(&mut rt, 0.1);
         assert_eq!(intents.try_recv(), Ok(UserIntent::CancelCountdown));
+        assert_eq!(secs_left(&hub), None);
+    }
+
+    #[test]
+    fn an_approval_prompt_waits_before_enabling_allow_and_lets_deny_work_immediately() {
+        let (hub, intents, mut rt) = hud();
+        start_approval(&hub);
+        frame(&mut rt, 0.0);
+        assert_eq!(secs_left(&hub), Some(60));
+        rt.click("approval-yes");
+        frame(&mut rt, 0.0);
+        assert!(intents.try_recv().is_err());
+
+        frame(&mut rt, 1.1);
+        rt.click("approval-yes");
+        frame(&mut rt, 0.1);
+        assert_eq!(intents.try_recv(), Ok(UserIntent::AllowAction));
+        assert_eq!(secs_left(&hub), None);
+
+        start_approval(&hub);
+        frame(&mut rt, 0.0);
+        rt.click("approval-no");
+        frame(&mut rt, 0.1);
+        assert_eq!(intents.try_recv(), Ok(UserIntent::DenyAction));
         assert_eq!(secs_left(&hub), None);
     }
 
@@ -670,7 +754,7 @@ mod tests {
         frame(&mut rt, 0.0);
         rt.click("prompt");
         frame(&mut rt, 0.1);
-        start_countdown(&hub);
+        start_countdown(&hub, false);
         frame(&mut rt, 0.1);
         press(&mut rt, Key::Text("a".into()));
         assert_eq!(lock(&hub.ui).hud.prompt, "a");

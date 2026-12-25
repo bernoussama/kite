@@ -78,10 +78,13 @@ impl Trace {
             RunEvent::Observing | RunEvent::Observed(_) | RunEvent::Thinking => return,
             RunEvent::GuideDraw(marks) => json!({"step": "drew", "marks": marks}),
             RunEvent::ActionPlanned(a) => json!({"step": "planned", "action": describe_action(a)}),
-            RunEvent::ActionExecuted(a) => json!({"step": "did", "action": describe_action(a)}),
+            RunEvent::ActionExecuted(a, on) => {
+                json!({"step": "did", "action": describe_action(a), "on": on})
+            }
             RunEvent::CountdownStarted { reason, .. } => {
                 json!({"step": "countdown", "reason": reason})
             }
+            RunEvent::ApprovalAsked { reason, .. } => json!({"step": "asked", "reason": reason}),
             RunEvent::Refused(why) => json!({"step": "refused", "why": why.to_string()}),
             RunEvent::Done(summary) => json!({"step": "done", "summary": summary}),
             RunEvent::Error(why) => json!({"step": "error", "why": why}),

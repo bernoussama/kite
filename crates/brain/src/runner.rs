@@ -9,8 +9,9 @@ use crate::provider::{HistoryTurn, LlmProvider, ProviderError, TurnRequest};
 use crate::trace::Trace;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
+use kite_core::landing::Landing;
 use kite_core::os::{PlatformError, StopChannel};
-use kite_core::safety::{COUNTDOWN_SECS, Refusal};
+use kite_core::safety::{ANSWER_SECS, Answer, Ask, COUNTDOWN_SECS, Refusal};
 use kite_core::screen_graph::{ProcessRef, ScreenSnapshot};
 use kite_core::session::{Outcome, Session};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,9 +38,18 @@ pub enum RunEvent {
     Observed(Arc<ScreenSnapshot>),
     Thinking,
     ActionPlanned(AgentAction),
-    ActionExecuted(AgentAction),
+    /// And what it touched.
+    ActionExecuted(AgentAction, Vec<Landing>),
     GuideDraw(Vec<OverlayCmd>),
+    /// Kite cannot tell what an action would do. It runs after this unless cancelled.
     CountdownStarted {
+        secs: u64,
+        reason: String,
+        /// Moving the mouse or pressing any key cancels it too.
+        input_stops: bool,
+    },
+    /// An action posts, sends, deletes or pays, or may. Without a yes in time it does not run.
+    ApprovalAsked {
         secs: u64,
         reason: String,
     },
@@ -149,10 +159,15 @@ impl Conversation {
     }
 }
 
+/// Asked over and over, while a question is open, for what the user said to it.
+pub type Answers = Box<dyn FnMut() -> Option<Answer>>;
+
 pub struct AgentRunner {
     provider: Box<dyn LlmProvider>,
     config: BrainConfig,
     conversation: Conversation,
+    /// Without one nobody is there to say yes.
+    answers: Option<Answers>,
 }
 
 /// What a run has done so far.
@@ -172,7 +187,15 @@ impl AgentRunner {
             provider,
             config,
             conversation: Conversation::default(),
+            answers: None,
         }
+    }
+
+    /// Put questions to a user who can see them, whatever the configuration says about runs
+    /// that nobody watches.
+    pub fn answered_by(mut self, answers: Answers) -> Self {
+        self.answers = Some(answers);
+        self
     }
 
     /// Remember what earlier runs did, and let later ones know about this one.
@@ -335,8 +358,14 @@ impl AgentRunner {
                     }
                     break;
                 }
-                let described = describe_action(action);
-                let done = match apply_action(session, &seen, action, &self.config, on_event)? {
+                let approval = match &mut self.answers {
+                    Some(user) => Approval::User(user),
+                    None if self.config.headless_deny_confirm => Approval::Nobody,
+                    None => Approval::Always,
+                };
+                let applied = apply_action(session, &seen, action, approval, on_event)?;
+                let described = describe_step(action, session.landings());
+                let done = match applied {
                     Applied::Executed { guide, done } => {
                         tally.executed += 1;
                         unchecked |= acts(action);
@@ -364,9 +393,16 @@ impl AgentRunner {
                                 ));
                                 break;
                             }
+                            Refusal::NotApproved => {
+                                feedback.push(
+                                    "The user was asked and did not say yes, so it did not run, nor did the rest of that batch. Do not try it again in any other way. Carry on without it, or finish with done and say what is left."
+                                        .into(),
+                                );
+                                break;
+                            }
                             _ if denied => {
                                 feedback.push(
-                                    "Destructive action confirmation was denied in headless mode; remaining actions in that batch were aborted."
+                                    "It needs the user, and nobody is watching: confirmation was denied in headless mode. Remaining actions in that batch were aborted."
                                         .into(),
                                 );
                                 break;
@@ -376,7 +412,10 @@ impl AgentRunner {
                     }
                 };
                 progressed = true;
-                on_event(RunEvent::ActionExecuted(action.clone()));
+                on_event(RunEvent::ActionExecuted(
+                    action.clone(),
+                    session.landings().to_vec(),
+                ));
                 if let Some(summary) = done {
                     on_event(RunEvent::Done(summary.clone()));
                     return Ok(RunOutcome::Done(summary));
@@ -436,11 +475,19 @@ enum Applied {
     },
 }
 
+/// Who lets an action run that is not known to be harmless.
+enum Approval<'a> {
+    User(&'a mut Answers),
+    /// The configuration, once the user had [`COUNTDOWN_SECS`] to stop it.
+    Always,
+    Nobody,
+}
+
 fn apply_action(
     session: &mut Session,
     seen: &ScreenSnapshot,
     action: &AgentAction,
-    config: &BrainConfig,
+    approval: Approval,
     emit: &mut dyn FnMut(RunEvent),
 ) -> Result<Applied, PlatformError> {
     let outcome = match session.step(action, seen) {
@@ -453,7 +500,7 @@ fn apply_action(
         }
         Err(err) => return Err(err),
     };
-    resolve_outcome(session, seen, action, outcome, config, emit)
+    resolve_outcome(session, seen, action, outcome, approval, emit)
 }
 
 fn resolve_outcome(
@@ -461,7 +508,7 @@ fn resolve_outcome(
     seen: &ScreenSnapshot,
     action: &AgentAction,
     outcome: Outcome,
-    config: &BrainConfig,
+    approval: Approval,
     emit: &mut dyn FnMut(RunEvent),
 ) -> Result<Applied, PlatformError> {
     match outcome {
@@ -483,24 +530,36 @@ fn resolve_outcome(
             guide: None,
             done: Some(summary),
         }),
-        Outcome::NeedsConfirmation {
-            countdown_secs,
-            reason,
-            ticket,
-        } => {
-            emit(RunEvent::CountdownStarted {
-                secs: countdown_secs,
-                reason: reason.clone(),
+        Outcome::NeedsConfirmation { reason, ticket } => {
+            emit(match ticket.ask() {
+                Ask::Countdown => RunEvent::CountdownStarted {
+                    secs: COUNTDOWN_SECS,
+                    reason: reason.clone(),
+                    input_stops: session.platform.stop.any_input_stops(),
+                },
+                Ask::Yes => RunEvent::ApprovalAsked {
+                    secs: ANSWER_SECS,
+                    reason: reason.clone(),
+                },
             });
-            if config.headless_deny_confirm {
-                return Ok(Applied::Refused {
-                    refusal: Refusal::Invalid(format!(
-                        "confirmation denied in headless mode: {reason}"
-                    )),
-                    denied: true,
-                });
-            }
-            let confirmed = match session.confirm(ticket, seen) {
+            let asked = Instant::now();
+            let mut always = move || {
+                let waited = asked.elapsed() >= Duration::from_secs(COUNTDOWN_SECS);
+                waited.then(|| Answer::Yes(Instant::now()))
+            };
+            let answer: &mut dyn FnMut() -> Option<Answer> = match approval {
+                Approval::User(user) => user,
+                Approval::Always => &mut always,
+                Approval::Nobody => {
+                    return Ok(Applied::Refused {
+                        refusal: Refusal::Invalid(format!(
+                            "confirmation denied in headless mode: {reason}"
+                        )),
+                        denied: true,
+                    });
+                }
+            };
+            let confirmed = match session.confirm(ticket, seen, answer) {
                 Ok(outcome) => outcome,
                 Err(PlatformError::Stopped(channel)) => {
                     return Ok(Applied::Refused {
@@ -515,7 +574,7 @@ fn resolve_outcome(
                     refusal: Refusal::CountdownRunning,
                     denied: true,
                 }),
-                other => resolve_outcome(session, seen, action, other, config, emit),
+                other => resolve_outcome(session, seen, action, other, Approval::Nobody, emit),
             }
         }
         Outcome::Refused(refusal) => Ok(Applied::Refused {
@@ -558,7 +617,7 @@ fn base_instructions(mode: RunMode) -> String {
             "Mode: Background. You may ONLY emit ax_invoke and ax_set_value on the bound app's accessibility nodes, plus wait and done. Never emit pointer or keyboard input."
         }
         RunMode::Drive => {
-            "Mode: Drive. Pointer, keyboard and accessibility actions are allowed. Destructive actions wait out a 5 second stop-interruptible countdown."
+            "Mode: Drive. Pointer, keyboard and accessibility actions are allowed. What posts, sends, deletes or pays waits for the user to say yes. What cannot be told apart from that, such as a bare point on an unnamed control, waits out a 5 second countdown, so name the target by its ax_id."
         }
     };
     format!(
@@ -618,6 +677,16 @@ fn describe_goal_action(action: &AgentAction) -> String {
 
 pub(crate) fn describe_action(action: &AgentAction) -> String {
     describe_goal_action(action)
+}
+
+/// An action and what it really touched, for the history.
+fn describe_step(action: &AgentAction, on: &[Landing]) -> String {
+    let action = describe_action(action);
+    if on.is_empty() {
+        return action;
+    }
+    let on: Vec<String> = on.iter().map(ToString::to_string).collect();
+    format!("{action} on {}", on.join(" to "))
 }
 
 /// Compact AX summary for the model. `AxTree` is already redacted; secrets never
@@ -688,6 +757,3 @@ pub fn summarize_ax(seen: &ScreenSnapshot) -> String {
     }
     out
 }
-
-/// Sanity constant exposed for tests: the destructive countdown is 5 seconds.
-pub const DESTRUCTIVE_COUNTDOWN_SECS: u64 = COUNTDOWN_SECS;

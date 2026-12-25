@@ -1,25 +1,115 @@
 //! The one place that decides whether an action may touch the machine.
 //!
-//! Backends only accept a [`Permit`], and only this module can create one.
+//! Backends only accept a [`Permit`], and only this module can create one. It takes a
+//! [`Risk`] to do so, and what is not harmless also takes the user's part in it.
 
 use crate::action::{AgentAction, Modifier, OverlayCmd, RunMode, Target};
 use crate::coords::{GlobalPt, norm_to_global};
+use crate::landing::{Kind, Landing, Spot};
 use crate::os::{AxOp, InputOp, StopChannel};
 use crate::screen_graph::{AxNode, ProcessRef, ScreenSnapshot, Stale};
 use std::time::{Duration, Instant};
 
+pub use seal::Permit;
+
+/// How long the user can cancel something Kite cannot judge.
 pub const COUNTDOWN_SECS: u64 = 5;
+/// How long a question waits. After that the answer is no.
+pub const ANSWER_SECS: u64 = 60;
+/// A yes sooner than this was meant for whatever was on the screen before the question.
+pub const TOO_SOON: Duration = Duration::from_secs(1);
 
-/// Proof that the gate approved exactly this operation. Not cloneable, so it is
-/// spent when a backend consumes it.
-#[derive(Debug, PartialEq)]
-pub struct Permit<T>(T);
+/// What running an action could do. There is no value for "did not check".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Risk {
+    /// Runs at once.
+    Harmless,
+    /// Kite cannot tell, and why. Runs after a countdown that the user can cancel.
+    Unknown(String),
+    /// It posts, sends, deletes or pays, or may, and how Kite knows. Runs only after a yes.
+    Risky(String),
+}
 
-impl<T> Permit<T> {
-    pub fn into_op(self) -> T {
-        self.0
+impl Risk {
+    fn worst(self, other: Self) -> Self {
+        match (&self, &other) {
+            (Self::Risky(_), _) | (_, Self::Harmless) => self,
+            (_, Self::Risky(_)) | (Self::Harmless, _) => other,
+            _ => self,
+        }
+    }
+
+    /// What the user has to do about it, and why.
+    fn question(&self) -> Option<(Ask, &str)> {
+        match self {
+            Self::Harmless => None,
+            Self::Unknown(why) => Some((Ask::Countdown, why)),
+            Self::Risky(why) => Some((Ask::Yes, why)),
+        }
     }
 }
+
+/// What an action waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// It runs after [`COUNTDOWN_SECS`] unless the user cancels.
+    Countdown,
+    /// It does not run unless the user says yes within [`ANSWER_SECS`].
+    Yes,
+}
+
+/// What the user said to a question. Silence is no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// And when they said it.
+    Yes(Instant),
+    No,
+}
+
+/// Nothing else in this module can make a [`Permit`] or skip the check for one.
+mod seal {
+    use super::Risk;
+
+    /// Proof that the gate approved exactly this operation. Not cloneable, so it is
+    /// spent when a backend consumes it.
+    #[derive(Debug, PartialEq)]
+    pub struct Permit<T>(T);
+
+    impl<T> Permit<T> {
+        pub(super) fn new(op: T, _: &Cleared) -> Self {
+            Self(op)
+        }
+
+        pub fn into_op(self) -> T {
+            self.0
+        }
+    }
+
+    /// The user's part in letting an action run.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Consent {
+        /// Nothing was asked yet.
+        None,
+        /// They let the countdown end.
+        CountedDown,
+        Yes,
+    }
+
+    /// Proof that the risk was judged and that the user did their part.
+    pub(super) struct Cleared(());
+
+    impl Cleared {
+        pub(super) fn new(risk: &Risk, consent: Consent) -> Option<Self> {
+            let enough = match risk {
+                Risk::Harmless => true,
+                Risk::Unknown(_) => consent != Consent::None,
+                Risk::Risky(_) => consent == Consent::Yes,
+            };
+            enough.then_some(Self(()))
+        }
+    }
+}
+use seal::{Cleared, Consent};
 
 #[derive(Debug, PartialEq)]
 pub enum Allowed {
@@ -44,21 +134,43 @@ pub enum Refusal {
     Stale(#[from] Stale),
     #[error("the confirmation countdown is still running")]
     CountdownRunning,
+    #[error("the user did not say yes")]
+    NotApproved,
     #[error("invalid action: {0}")]
     Invalid(String),
 }
 
-/// A destructive action waiting out its countdown.
+/// An action waiting for its countdown or for a yes.
 #[derive(Debug, PartialEq)]
 pub struct Ticket {
     action: AgentAction,
-    reason: String,
-    ready_at: Instant,
+    ask: Ask,
+    risk: Risk,
+    landings: Vec<Landing>,
+    asked: Instant,
 }
 
 impl Ticket {
-    pub fn ready_at(&self) -> Instant {
-        self.ready_at
+    pub fn ask(&self) -> Ask {
+        self.ask
+    }
+
+    pub fn action(&self) -> &AgentAction {
+        &self.action
+    }
+
+    /// When the countdown ends, or when silence becomes a no.
+    pub fn ends(&self) -> Instant {
+        let secs = match self.ask {
+            Ask::Countdown => COUNTDOWN_SECS,
+            Ask::Yes => ANSWER_SECS,
+        };
+        self.asked + Duration::from_secs(secs)
+    }
+
+    /// Whether a yes said at `at` answers this question.
+    pub fn accepts(&self, at: Instant) -> bool {
+        at >= self.asked + TOO_SOON && at <= self.ends()
     }
 }
 
@@ -68,7 +180,6 @@ pub enum Verdict {
     /// Dry run: what would have happened.
     Plan(String),
     NeedsConfirmation {
-        countdown_secs: u64,
         reason: String,
         ticket: Ticket,
     },
@@ -81,6 +192,8 @@ pub struct GateContext<'a> {
     pub seen: &'a ScreenSnapshot,
     /// The screen as it is now.
     pub now: &'a ScreenSnapshot,
+    /// What the action would touch, as of now.
+    pub landings: &'a [Landing],
     pub armed: &'a [StopChannel],
     pub stopped: Option<StopChannel>,
     /// Whoever holds the bound app's pid right now.
@@ -101,6 +214,15 @@ pub struct SafetyGate {
     policy: Policy,
     /// Text typed since the last Enter, so that `su` + `do` is still `sudo`.
     typed: String,
+}
+
+/// An action that passed every check but its risk.
+enum Op {
+    Input(InputOp),
+    Ax(AxOp),
+    Overlay(Vec<OverlayCmd>),
+    Wait(Duration),
+    Done(String),
 }
 
 impl SafetyGate {
@@ -145,68 +267,105 @@ impl SafetyGate {
     }
 
     pub fn evaluate(&mut self, action: &AgentAction, ctx: &GateContext) -> Verdict {
-        self.decide(action, ctx, None)
+        self.decide(action, ctx, Consent::None)
     }
 
-    /// Re-judge a destructive action after its countdown. Every other check runs
-    /// again: the screen or the stop state may have changed while waiting.
-    pub fn confirm(&mut self, ticket: Ticket, ctx: &GateContext) -> Verdict {
-        if ctx.stopped.is_none() && ctx.clock < ticket.ready_at {
-            return Verdict::Refuse(Refusal::CountdownRunning);
-        }
-        self.decide(&ticket.action, ctx, Some(&ticket.reason))
-    }
-
-    fn decide(
+    /// Judge an action again after its countdown or its answer. Every other check runs again
+    /// too: the screen or the stop state may have changed while waiting. If it would now touch
+    /// something else than what the user was asked about, it does not run.
+    /// `None` is a user who said nothing.
+    pub fn confirm(
         &mut self,
-        action: &AgentAction,
+        ticket: Ticket,
+        answer: Option<Answer>,
         ctx: &GateContext,
-        confirmed: Option<&str>,
     ) -> Verdict {
-        if self.policy == Policy::DryRun {
-            return Verdict::Plan(self.plan(action, ctx.seen));
+        if let Some(channel) = ctx.stopped {
+            return Verdict::Refuse(Refusal::Stopped(channel));
         }
-        let allowed = match self.permit(action, ctx) {
-            Ok(allowed) => allowed,
+        let consent = match (ticket.ask, answer) {
+            (Ask::Yes, Some(Answer::Yes(at))) if ticket.accepts(at) => Consent::Yes,
+            (Ask::Yes, _) | (Ask::Countdown, Some(Answer::No)) => {
+                return Verdict::Refuse(Refusal::NotApproved);
+            }
+            (Ask::Countdown, _) if ctx.clock < ticket.ends() => {
+                return Verdict::Refuse(Refusal::CountdownRunning);
+            }
+            (Ask::Countdown, _) => Consent::CountedDown,
+        };
+        if ticket.landings != ctx.landings || ticket.risk != self.risk(&ticket.action, ctx.landings)
+        {
+            // Staleness has its own, better words for most changes.
+            return match self.check(&ticket.action, ctx) {
+                Err(refusal) => Verdict::Refuse(refusal),
+                Ok(_) => Verdict::Refuse(Refusal::Stale(Stale::Landing)),
+            };
+        }
+        self.decide(&ticket.action, ctx, consent)
+    }
+
+    fn decide(&mut self, action: &AgentAction, ctx: &GateContext, consent: Consent) -> Verdict {
+        let risk = self.risk(action, ctx.landings);
+        if self.policy == Policy::DryRun {
+            return Verdict::Plan(self.plan(action, ctx, &risk));
+        }
+        let op = match self.check(action, ctx) {
+            Ok(op) => op,
             Err(refusal) => return Verdict::Refuse(refusal),
         };
-        if let Some(reason) = self.destructive(action, ctx.now) {
-            // A countdown nobody can interrupt is not a safeguard.
-            if ctx.armed.is_empty() {
-                return Verdict::Refuse(Refusal::NoStopChannel);
-            }
-            if confirmed != Some(reason.as_str()) {
+        let question = risk.question();
+        // A wait nobody can interrupt is not a safeguard.
+        if question.is_some() && ctx.armed.is_empty() {
+            return Verdict::Refuse(Refusal::NoStopChannel);
+        }
+        let cleared = match (Cleared::new(&risk, consent), question) {
+            (Some(cleared), _) => cleared,
+            (None, Some((ask, why))) => {
                 return Verdict::NeedsConfirmation {
-                    countdown_secs: COUNTDOWN_SECS,
+                    reason: why.to_owned(),
                     ticket: Ticket {
                         action: action.clone(),
-                        reason: reason.clone(),
-                        ready_at: ctx.clock + Duration::from_secs(COUNTDOWN_SECS),
+                        ask,
+                        landings: ctx.landings.to_vec(),
+                        asked: ctx.clock,
+                        risk,
                     },
-                    reason,
                 };
             }
-        }
+            (None, None) => return Verdict::Refuse(Refusal::NotApproved),
+        };
         match action {
-            AgentAction::TypeText { text } => self.typed.push_str(text),
+            AgentAction::TypeText { text } => {
+                self.typed.push_str(text);
+                // Only the last line is still waiting for its Enter.
+                if let Some(end) = self.typed.rfind(NEWLINES) {
+                    self.typed.drain(..=end);
+                }
+            }
             AgentAction::KeyChord { key, .. } if is_enter(key) => self.typed.clear(),
             _ => {}
         }
-        Verdict::Allow(allowed)
+        Verdict::Allow(match op {
+            Op::Input(op) => Allowed::Input(Permit::new(op, &cleared)),
+            Op::Ax(op) => Allowed::Ax(Permit::new(op, &cleared)),
+            Op::Overlay(commands) => Allowed::Overlay(commands),
+            Op::Wait(time) => Allowed::Wait(time),
+            Op::Done(summary) => Allowed::Done(summary),
+        })
     }
 
-    /// Mode, stop, process and freshness rules. Destructiveness is judged separately.
-    fn permit(&self, action: &AgentAction, ctx: &GateContext) -> Result<Allowed, Refusal> {
+    /// Mode, stop, process and freshness rules. The risk is judged separately.
+    fn check(&self, action: &AgentAction, ctx: &GateContext) -> Result<Op, Refusal> {
         if let Some(channel) = ctx.stopped {
             return Err(Refusal::Stopped(channel));
         }
         let wrong_mode = || Refusal::Mode(self.mode());
         match action {
-            AgentAction::Done { summary } => return Ok(Allowed::Done(summary.clone())),
-            AgentAction::Wait { ms } => return Ok(Allowed::Wait(Duration::from_millis(*ms))),
+            AgentAction::Done { summary } => return Ok(Op::Done(summary.clone())),
+            AgentAction::Wait { ms } => return Ok(Op::Wait(Duration::from_millis(*ms))),
             AgentAction::GuideDraw { commands } => {
                 return match self.policy {
-                    Policy::Guide | Policy::Drive => Ok(Allowed::Overlay(commands.clone())),
+                    Policy::Guide | Policy::Drive => Ok(Op::Overlay(commands.clone())),
                     _ => Err(wrong_mode()),
                 };
             }
@@ -239,7 +398,7 @@ impl SafetyGate {
             ctx.seen.check_point(ctx.now, p)?;
             Ok(p)
         };
-        let input = |op| Ok(Allowed::Input(Permit(op)));
+        let input = |op| Ok(Op::Input(op));
         match action {
             AgentAction::AxInvoke { id, action } => {
                 ctx.seen.check_node(ctx.now, id)?;
@@ -251,17 +410,17 @@ impl SafetyGate {
                 let action = chosen
                     .ok_or_else(|| Refusal::Invalid(format!("{id} does not offer that action")))?
                     .clone();
-                Ok(Allowed::Ax(Permit(AxOp::Invoke {
+                Ok(Op::Ax(AxOp::Invoke {
                     id: id.clone(),
                     action,
-                })))
+                }))
             }
             AgentAction::AxSetValue { id, value } => {
                 ctx.seen.check_node(ctx.now, id)?;
-                Ok(Allowed::Ax(Permit(AxOp::SetValue {
+                Ok(Op::Ax(AxOp::SetValue {
                     id: id.clone(),
                     value: value.clone(),
-                })))
+                }))
             }
             AgentAction::Click {
                 target,
@@ -306,58 +465,91 @@ impl SafetyGate {
         }
     }
 
-    /// Why this action needs a countdown, if it does.
-    fn destructive(&self, action: &AgentAction, snap: &ScreenSnapshot) -> Option<String> {
-        let node = |id: &str| snap.tree.get(id);
-        let under = |target: &Target| match target {
-            Target::AxId(id) => node(id),
-            _ => snap.tree.at(locate(target, snap).ok()?),
+    /// What running `action` could do, given everything it would touch.
+    fn risk(&self, action: &AgentAction, on: &[Landing]) -> Risk {
+        // Nothing resolved the target, so nothing vouches for it either.
+        let nowhere = || Landing::Unknown("its target was not looked up".into());
+        let first = on.first().cloned().unwrap_or_else(nowhere);
+        let harmless = Risk::Harmless;
+        let text = |t: &str| match command_word(t) {
+            Some(word) => Risk::Unknown(format!("The text contains \"{word}\"")),
+            None => Risk::Harmless,
         };
-        let label = |n: Option<&AxNode>| -> Option<String> {
-            let n = n?;
-            if n.sensitive {
-                return Some("targets a password or secret field".into());
-            }
-            labels(n, snap)
-                .iter()
-                .find_map(|l| destructive_word(l).map(|w| format!("target is labelled \"{w}\"")))
-        };
-        let text = |t: &str| destructive_word(t).map(|w| format!("text contains \"{w}\""));
         match action {
-            AgentAction::AxInvoke { id, action } => label(node(id)).or_else(|| {
-                destructive_word(action.as_deref()?).map(|w| format!("action is \"{w}\""))
-            }),
-            AgentAction::AxSetValue { id, value } => label(node(id)).or_else(|| text(value)),
-            AgentAction::Click { target, .. } => label(under(target)),
-            AgentAction::Drag { from, to } => label(under(from)).or_else(|| label(under(to))),
-            AgentAction::TypeText { text: new } => {
-                if snap.tree.focused().is_some_and(|n| n.sensitive) {
-                    return Some("types into a password or secret field".into());
-                }
-                text(&format!("{}{new}", self.typed))
+            AgentAction::Click { .. } => press(&first),
+            AgentAction::Drag { .. } => {
+                let to = on.get(1).cloned().unwrap_or_else(nowhere);
+                press(&first).worst(press(&to))
             }
-            AgentAction::KeyChord { mods, key } => destructive_chord(mods, key).or_else(|| {
-                if !is_enter(key) {
-                    return None;
+            AgentAction::AxInvoke { action, .. } => {
+                let verb = action.as_deref().and_then(risky_word);
+                let verb = verb.map(|w| Risk::Risky(format!("The action is called \"{w}\"")));
+                press(&first).worst(verb.unwrap_or(harmless))
+            }
+            AgentAction::AxSetValue { value, .. } => match &first {
+                Landing::On(spot) if spot.secret => secret(),
+                Landing::On(spot) if risky_word(&spot.name).is_some() => {
+                    Risk::Unknown(format!("This fills in {spot}"))
                 }
-                // Enter commits whatever is on the line or activates the focused control.
-                text(&self.typed).or_else(|| label(snap.tree.focused()))
-            }),
-            _ => None,
+                _ => text(value),
+            },
+            AgentAction::TypeText { text: new } => {
+                if matches!(&first, Landing::On(spot) if spot.secret) {
+                    return secret();
+                }
+                // On a focused button, a space presses it.
+                let pressed = match &first {
+                    Landing::On(spot) if spot.kind == Kind::Field => harmless,
+                    Landing::On(_) if new.contains(' ') => press(&first),
+                    Landing::Unknown(_) if !new.is_empty() && new.trim().is_empty() => {
+                        press(&first)
+                    }
+                    _ => harmless,
+                };
+                // Whatever comes after a Tab or an Enter goes to a control nobody looked at.
+                let blind = Risk::Unknown("This types on after Tab or Enter".into());
+                let line = format!("{}{new}", self.typed);
+                let typed = match line.find(NEWLINES).map(|end| &line[end..]) {
+                    None => text(&line),
+                    Some("\n" | "\r" | "\r\n") => enter(&first, &line),
+                    Some(_) => enter(&first, &line).worst(blind.clone()),
+                };
+                let tabbed = if new.contains('\t') {
+                    blind
+                } else {
+                    Risk::Harmless
+                };
+                typed.worst(pressed).worst(tabbed)
+            }
+            AgentAction::KeyChord { mods, key } => {
+                if let Some(why) = destructive_chord(mods, key) {
+                    return Risk::Risky(why);
+                }
+                // Those belong to the desktop, except on a Mac.
+                if mods.contains(&Modifier::Super) && !cfg!(target_os = "macos") {
+                    return harmless;
+                }
+                if is_enter(key) {
+                    enter(&first, &self.typed)
+                } else if is_space(key) {
+                    press(&first)
+                } else {
+                    harmless
+                }
+            }
+            AgentAction::Scroll { .. }
+            | AgentAction::GuideDraw { .. }
+            | AgentAction::Wait { .. }
+            | AgentAction::Done { .. } => harmless,
         }
     }
 
-    fn plan(&self, action: &AgentAction, snap: &ScreenSnapshot) -> String {
-        let at = |t: &Target| match locate(t, snap) {
-            Ok(p) => {
-                let node = match t {
-                    Target::AxId(id) => snap.tree.get(id),
-                    _ => snap.tree.at(p),
-                };
-                let on = node.map_or(String::new(), |n| format!(" on {} {:?}", n.role, n.name));
-                format!("({:.0}, {:.0}){on}", p.x, p.y)
-            }
-            Err(e) => format!("<{e}>"),
+    fn plan(&self, action: &AgentAction, ctx: &GateContext, risk: &Risk) -> String {
+        let snap = ctx.seen;
+        let at = |t: &Target, on: usize| match (locate(t, snap), ctx.landings.get(on)) {
+            (Ok(p), Some(on)) => format!("({:.0}, {:.0}) on {on}", p.x, p.y),
+            (Ok(p), None) => format!("({:.0}, {:.0})", p.x, p.y),
+            (Err(e), _) => format!("<{e}>"),
         };
         let shown = |text: &str, secret: bool| {
             if secret {
@@ -382,11 +574,11 @@ impl SafetyGate {
                 button,
                 count,
             } => {
-                format!("{button:?} click x{count} at {}", at(target))
+                format!("{button:?} click x{count} at {}", at(target, 0))
             }
-            AgentAction::Drag { from, to } => format!("drag {} to {}", at(from), at(to)),
+            AgentAction::Drag { from, to } => format!("drag {} to {}", at(from, 0), at(to, 1)),
             AgentAction::Scroll { target, dx, dy } => {
-                format!("scroll ({dx}, {dy}) at {}", at(target))
+                format!("scroll ({dx}, {dy}) at {}", at(target, 0))
             }
             AgentAction::TypeText { text } => {
                 format!("type {}", shown(text, secret(snap.tree.focused())))
@@ -398,9 +590,12 @@ impl SafetyGate {
             AgentAction::Wait { ms } => format!("wait {ms} ms"),
             AgentAction::Done { summary } => format!("done: {summary}"),
         };
-        match self.destructive(action, snap) {
-            Some(reason) => format!("{what} [Drive would count down {COUNTDOWN_SECS}s: {reason}]"),
-            None => what,
+        match risk {
+            Risk::Harmless => what,
+            Risk::Unknown(why) => {
+                format!("{what} [Drive would count down {COUNTDOWN_SECS}s: {why}]")
+            }
+            Risk::Risky(why) => format!("{what} [Drive would ask first: {why}]"),
         }
     }
 }
@@ -425,37 +620,145 @@ pub fn locate(target: &Target, snap: &ScreenSnapshot) -> Result<GlobalPt, Refusa
     }
 }
 
-/// The words a user would read on this element: its own, its contents' when it is an
-/// unnamed control, and those of the control it sits in. An unnamed container is not
-/// described by what it holds, or blank space beside a delete button would count.
-fn labels<'a>(node: &'a AxNode, snap: &'a ScreenSnapshot) -> Vec<&'a str> {
-    let mut found = vec![node.name.as_str()];
-    if node.name.trim().is_empty() && !node.actions.is_empty() {
-        found.extend(snap.tree.children(&node.id).map(|c| c.name.as_str()));
-    }
-    let mut at = node;
-    for _ in 0..4 {
-        let Some(parent) = at.parent.as_deref().and_then(|p| snap.tree.get(p)) else {
-            break;
-        };
-        if !parent.actions.is_empty() {
-            found.push(&parent.name);
+fn secret() -> Risk {
+    Risk::Risky("This is a password or secret field".into())
+}
+
+/// What pressing a spot could do.
+pub(crate) fn press(on: &Landing) -> Risk {
+    let spot = match on {
+        Landing::On(spot) => spot,
+        Landing::Unknown(why) => {
+            return Risk::Unknown(format!("Kite cannot tell what this is: {why}"));
         }
-        at = parent;
+    };
+    // Whatever long text says, pressing it does something else.
+    let word = (spot.kind == Kind::Button || spot.is_label())
+        .then(|| risky_word(&spot.name))
+        .flatten();
+    match spot.kind {
+        _ if spot.secret => secret(),
+        // Puts the cursor there.
+        Kind::Field => Risk::Harmless,
+        Kind::Button if spot.dialog && !backs_out(&spot.name) => {
+            Risk::Risky(format!("This answers a dialog with {spot}"))
+        }
+        _ => word.map_or(Risk::Harmless, |_| {
+            Risk::Risky(format!("This presses {spot}"))
+        }),
     }
-    found
 }
 
-fn destructive_word(text: &str) -> Option<&'static str> {
-    const WORDS: [&str; 10] = [
-        "delete", "remove", "send", "pay", "buy", "purchase", "submit", "rm", "sudo", "drop",
+/// What Enter could do in or on a spot, with `line` typed before it.
+fn enter(on: &Landing, line: &str) -> Risk {
+    let Landing::On(
+        field @ Spot {
+            kind: Kind::Field, ..
+        },
+    ) = on
+    else {
+        // A terminal, say, runs the line.
+        let typed = command_word(line).map(|w| Risk::Risky(format!("This enters \"{w}\"")));
+        return press(on).worst(typed.unwrap_or(Risk::Harmless));
+    };
+    if field.secret {
+        return secret();
+    }
+    let unsure = |why: &str| Risk::Unknown(format!("{why} {field}"));
+    if is_search(&field.name) {
+        return match (field.dialog, command_word(line)) {
+            (false, None) => Risk::Harmless,
+            _ => unsure("Enter may do more than search in"),
+        };
+    }
+    if risky_word(&field.name).is_some() || command_word(line).is_some() {
+        return Risk::Risky(format!("Enter may send {field}"));
+    }
+    unsure("Enter may send")
+}
+
+/// A field that only looks something up or goes there.
+fn is_search(name: &str) -> bool {
+    // "Address" alone is part of a form.
+    find_word(name, &["search", "find", "filter"]).is_some()
+        || name.to_lowercase().contains("address bar")
+}
+
+/// The whole label of a dialog button that leaves everything as it was.
+fn backs_out(label: &str) -> bool {
+    const LABELS: [&str; 14] = [
+        "cancel",
+        "close",
+        "back",
+        "go back",
+        "dismiss",
+        "no",
+        "no thanks",
+        "not now",
+        "later",
+        "maybe later",
+        "keep editing",
+        "continue editing",
+        "stay",
+        "don t",
     ];
-    text.split(|c: char| !c.is_alphanumeric())
-        .find_map(|word| WORDS.into_iter().find(|w| word.eq_ignore_ascii_case(w)))
+    let words: Vec<String> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    LABELS.contains(&words.join(" ").as_str())
 }
 
-fn is_enter(key: &str) -> bool {
+fn find_word(text: &str, words: &[&'static str]) -> Option<&'static str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .find_map(|word| words.iter().find(|w| word.eq_ignore_ascii_case(w)).copied())
+}
+
+/// A word that makes typed text a command or a decision.
+fn command_word(text: &str) -> Option<&'static str> {
+    find_word(
+        text,
+        &[
+            "delete", "remove", "send", "pay", "buy", "purchase", "submit", "rm", "sudo", "drop",
+        ],
+    )
+}
+
+/// A word on something to press that says it posts, sends, deletes or pays.
+pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
+    #[rustfmt::skip]
+    const WORDS: [&str; 41] = [
+        // Deletes or undoes.
+        "delete", "remove", "erase", "trash", "discard", "destroy", "wipe", "uninstall",
+        "drop", "rm", "reset", "overwrite", "revoke", "deactivate", "sudo",
+        // Others see it.
+        "send", "post", "publish", "reply", "repost", "retweet", "tweet", "comment", "share",
+        "submit", "invite", "merge", "deploy", "unsubscribe", "subscribe",
+        // Costs money.
+        "pay", "buy", "purchase", "checkout", "order", "donate", "transfer", "withdraw", "bid",
+        // Whatever it is, this is the last step.
+        "confirm", "approve",
+    ];
+    let phrase = || {
+        let words = label.to_lowercase();
+        let words: Vec<_> = words.split(|c: char| !c.is_alphanumeric()).collect();
+        words
+            .windows(2)
+            .any(|w| w == ["check", "out"])
+            .then_some("check out")
+    };
+    find_word(label, &WORDS).or_else(phrase)
+}
+
+const NEWLINES: [char; 2] = ['\n', '\r'];
+
+pub(crate) fn is_enter(key: &str) -> bool {
     ["return", "enter", "kp_enter", "iso_enter", "\n", "\r"].contains(&key.to_lowercase().as_str())
+}
+
+pub(crate) fn is_space(key: &str) -> bool {
+    [" ", "space", "kp_space"].contains(&key.to_lowercase().as_str())
 }
 
 fn destructive_chord(mods: &[Modifier], key: &str) -> Option<String> {
@@ -478,7 +781,9 @@ fn destructive_chord(mods: &[Modifier], key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::action::MouseButton;
+    use crate::coords::GlobalRect;
     use crate::fakes::{self, APP};
+    use crate::landing;
     use crate::screen_graph::{AxTree, Frame, PixelRect, TILE, TileGrid};
 
     struct World {
@@ -503,8 +808,23 @@ mod tests {
             }
         }
 
-        fn ctx(&self) -> GateContext<'_> {
+        fn judge(&self, gate: &mut SafetyGate, action: &AgentAction) -> Verdict {
+            gate.evaluate(action, &self.ctx(&self.landings(action)))
+        }
+
+        fn confirm(&self, gate: &mut SafetyGate, ticket: Ticket, said: Option<Answer>) -> Verdict {
+            let landings = self.landings(ticket.action());
+            gate.confirm(ticket, said, &self.ctx(&landings))
+        }
+
+        fn landings(&self, action: &AgentAction) -> Vec<Landing> {
+            let hit = |at| Ok(fakes::hit(self.now.tree.nodes(), at));
+            landing::resolve(action, &self.seen, &self.now, hit, || true)
+        }
+
+        fn ctx<'a>(&'a self, landings: &'a [Landing]) -> GateContext<'a> {
             GateContext {
+                landings,
                 seen: &self.seen,
                 now: &self.now,
                 armed: &self.armed,
@@ -577,7 +897,7 @@ mod tests {
         let mut gate = SafetyGate::dry_run();
         for action in writes() {
             assert!(
-                matches!(gate.evaluate(&action, &world.ctx()), Verdict::Plan(_)),
+                matches!(world.judge(&mut gate, &action), Verdict::Plan(_)),
                 "{action:?}"
             );
         }
@@ -587,14 +907,14 @@ mod tests {
     fn dry_run_plan_flags_destructive_actions_and_hides_secrets() {
         let mut world = World::new();
         let mut gate = SafetyGate::dry_run();
-        let Verdict::Plan(plan) = gate.evaluate(&click(fakes::DELETE), &world.ctx()) else {
+        let Verdict::Plan(plan) = world.judge(&mut gate, &click(fakes::DELETE)) else {
             panic!()
         };
-        assert!(plan.contains("Drive would count down 5s"), "{plan}");
+        assert!(plan.contains("Drive would ask first"), "{plan}");
 
         world.edit(|n| n.focused = n.id == fakes::PASSWORD);
         world.seen = world.now.clone();
-        let Verdict::Plan(plan) = gate.evaluate(&typed("hunter2"), &world.ctx()) else {
+        let Verdict::Plan(plan) = world.judge(&mut gate, &typed("hunter2")) else {
             panic!()
         };
         assert!(
@@ -611,12 +931,12 @@ mod tests {
             commands: vec![OverlayCmd::Clear],
         };
         assert!(matches!(
-            gate.evaluate(&draw, &world.ctx()),
+            world.judge(&mut gate, &draw),
             Verdict::Allow(Allowed::Overlay(_))
         ));
         for action in writes() {
             assert_eq!(
-                gate.evaluate(&action, &world.ctx()),
+                world.judge(&mut gate, &action),
                 Verdict::Refuse(Refusal::Mode(RunMode::Guide)),
                 "{action:?}"
             );
@@ -628,7 +948,7 @@ mod tests {
         let world = World::new();
         let mut gate = SafetyGate::background(APP);
         for action in writes() {
-            let verdict = gate.evaluate(&action, &world.ctx());
+            let verdict = world.judge(&mut gate, &action);
             if matches!(
                 action,
                 AgentAction::AxInvoke { .. } | AgentAction::AxSetValue { .. }
@@ -652,18 +972,18 @@ mod tests {
         };
         let mut gate = SafetyGate::background(APP);
         assert!(matches!(
-            gate.evaluate(&invoke(fakes::SAVE), &world.ctx()),
+            world.judge(&mut gate, &invoke(fakes::SAVE)),
             Verdict::Allow(_)
         ));
 
         for holder in [Some(recycled), None] {
             world.bound_process = holder;
-            let verdict = gate.evaluate(&invoke(fakes::SAVE), &world.ctx());
+            let verdict = world.judge(&mut gate, &invoke(fakes::SAVE));
             assert_eq!(verdict, Verdict::Refuse(Refusal::WrongProcess));
         }
         world.bound_process = Some(recycled);
         let mut other = SafetyGate::background(recycled);
-        let verdict = other.evaluate(&invoke(fakes::SAVE), &world.ctx());
+        let verdict = world.judge(&mut other, &invoke(fakes::SAVE));
         assert_eq!(verdict, Verdict::Refuse(Refusal::WrongProcess));
     }
 
@@ -672,179 +992,372 @@ mod tests {
         let mut world = World::new();
         let mut gate = SafetyGate::drive();
         world.armed.clear();
-        let refused = gate.evaluate(&click(fakes::SAVE), &world.ctx());
+        let refused = world.judge(&mut gate, &click(fakes::SAVE));
         assert_eq!(refused, Verdict::Refuse(Refusal::NoStopChannel));
 
         world.armed.push(StopChannel::Signal);
-        let allowed = gate.evaluate(&click(fakes::SAVE), &world.ctx());
+        let allowed = world.judge(&mut gate, &click(fakes::SAVE));
         assert!(
             matches!(allowed, Verdict::Allow(Allowed::Input(_))),
             "{allowed:?}"
         );
 
         world.stopped = Some(StopChannel::Signal);
-        let stopped = gate.evaluate(&click(fakes::SAVE), &world.ctx());
+        let stopped = world.judge(&mut gate, &click(fakes::SAVE));
         assert_eq!(
             stopped,
             Verdict::Refuse(Refusal::Stopped(StopChannel::Signal))
         );
     }
 
-    #[test]
-    fn destructive_actions_wait_out_a_countdown_that_can_be_stopped() {
-        let mut world = World::new();
-        let mut gate = SafetyGate::drive();
-        let mut ask = |world: &World| match gate.evaluate(&click(fakes::DELETE), &world.ctx()) {
-            Verdict::NeedsConfirmation {
-                countdown_secs,
-                ticket,
-                ..
-            } => (countdown_secs, ticket),
+    /// Everything an action can be judged as, with the words for why left out.
+    fn risk(world: &World, action: &AgentAction) -> Option<Ask> {
+        match world.judge(&mut SafetyGate::drive(), action) {
+            Verdict::Allow(_) => None,
+            Verdict::NeedsConfirmation { ticket, .. } => Some(ticket.ask()),
+            other => panic!("{action:?}: {other:?}"),
+        }
+    }
+
+    fn ask(world: &World, gate: &mut SafetyGate, action: &AgentAction) -> Ticket {
+        match world.judge(gate, action) {
+            Verdict::NeedsConfirmation { ticket, .. } => ticket,
             other => panic!("{other:?}"),
-        };
-        let (secs, early) = ask(&world);
-        let (_, stopped) = ask(&world);
-        let (_, moved) = ask(&world);
-        let (_, patient) = ask(&world);
-        assert_eq!(secs, 5);
+        }
+    }
 
-        world.clock += Duration::from_millis(4_999);
-        assert_eq!(
-            gate.confirm(early, &world.ctx()),
-            Verdict::Refuse(Refusal::CountdownRunning)
-        );
+    fn click_at(x: f64, y: f64) -> AgentAction {
+        AgentAction::Click {
+            target: Target::Global(GlobalPt { x, y }),
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
 
-        world.clock += Duration::from_millis(1);
-        world.stopped = Some(StopChannel::PhysicalInput);
-        let verdict = gate.confirm(stopped, &world.ctx());
-        assert_eq!(
-            verdict,
-            Verdict::Refuse(Refusal::Stopped(StopChannel::PhysicalInput))
-        );
-        world.stopped = None;
-
-        let before = world.now.clone();
-        world.now.window.as_mut().unwrap().address = "0xother".into();
-        let verdict = gate.confirm(moved, &world.ctx());
-        assert_eq!(verdict, Verdict::Refuse(Refusal::Stale(Stale::Window)));
-        world.now = before;
-
-        let verdict = gate.confirm(patient, &world.ctx());
-        assert!(
-            matches!(verdict, Verdict::Allow(Allowed::Input(_))),
-            "{verdict:?}"
-        );
+    /// Of the fake window, where there is nothing but the window.
+    fn blank() -> AgentAction {
+        click_at(2700.0, 400.0)
     }
 
     #[test]
-    fn destructive_classifier() {
+    fn a_risky_action_runs_only_after_a_yes_and_silence_is_no() {
+        let mut world = World::new();
+        let mut gate = SafetyGate::drive();
+        let asked = world.clock;
+        let yes = |after: Duration| Some(Answer::Yes(asked + after));
+        let minute = Duration::from_secs(ANSWER_SECS);
+        for (said, now, runs) in [
+            (None, minute, false),
+            (Some(Answer::No), minute, false),
+            // Meant for something that was on the screen before.
+            (yes(TOO_SOON - Duration::from_millis(1)), minute, false),
+            (yes(minute + Duration::from_millis(1)), minute * 2, false),
+            (yes(TOO_SOON), TOO_SOON, true),
+        ] {
+            world.clock = asked;
+            let ticket = ask(&world, &mut gate, &click(fakes::DELETE));
+            assert_eq!(ticket.ask(), Ask::Yes);
+            world.clock = asked + now;
+            let verdict = world.confirm(&mut gate, ticket, said);
+            if runs {
+                assert!(matches!(verdict, Verdict::Allow(Allowed::Input(_))));
+            } else {
+                assert_eq!(verdict, Verdict::Refuse(Refusal::NotApproved), "{said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_target_runs_only_after_its_countdown() {
+        let mut world = World::new();
+        let mut gate = SafetyGate::drive();
+        let countdown = Duration::from_secs(COUNTDOWN_SECS);
+        let tickets = [(); 3].map(|()| ask(&world, &mut gate, &blank()));
+        assert!(tickets.iter().all(|t| t.ask() == Ask::Countdown));
+        let [early, stopped, patient] = tickets;
+        world.clock += countdown - Duration::from_millis(1);
+        let verdict = world.confirm(&mut gate, early, None);
+        assert_eq!(verdict, Verdict::Refuse(Refusal::CountdownRunning));
+
+        world.clock += Duration::from_millis(1);
+        world.stopped = Some(StopChannel::PhysicalInput);
+        let verdict = world.confirm(&mut gate, stopped, None);
+        let by_input = Refusal::Stopped(StopChannel::PhysicalInput);
+        assert_eq!(verdict, Verdict::Refuse(by_input));
+
+        world.stopped = None;
+        let verdict = world.confirm(&mut gate, patient, None);
+        assert!(matches!(verdict, Verdict::Allow(Allowed::Input(_))));
+    }
+
+    #[test]
+    fn a_yes_is_for_the_target_it_was_asked_about() {
+        let mut world = World::new();
+        let mut gate = SafetyGate::drive();
+        let tickets = [(); 2].map(|()| ask(&world, &mut gate, &click(fakes::DELETE)));
+        let [covered, moved] = tickets;
+        world.clock += TOO_SOON;
+        let yes = Some(Answer::Yes(world.clock));
+        let before = world.now.clone();
+        // A menu opened over the button while the user was answering.
+        let button = before.tree.get(fakes::DELETE).unwrap().clone();
+        let mut nodes = before.tree.nodes().to_vec();
+        nodes.push(AxNode {
+            id: "a9".into(),
+            role: "menu item".into(),
+            name: "Delete everything".into(),
+            parent: Some("a1".into()),
+            ..button
+        });
+        world.now.tree = AxTree::new(nodes, false);
+        let verdict = world.confirm(&mut gate, covered, yes);
+        assert_eq!(verdict, Verdict::Refuse(Refusal::Stale(Stale::Landing)));
+
+        world.now = before;
+        world.now.window.as_mut().unwrap().address = "0xother".into();
+        let verdict = world.confirm(&mut gate, moved, yes);
+        assert_eq!(verdict, Verdict::Refuse(Refusal::Stale(Stale::Window)));
+    }
+
+    #[test]
+    fn what_each_action_waits_for() {
         let world = World::new();
-        let needs = |action: &AgentAction| {
-            matches!(
-                SafetyGate::drive().evaluate(action, &world.ctx()),
-                Verdict::NeedsConfirmation { .. }
-            )
-        };
-        // The delete button's own label child, hit by coordinates.
-        let label = world
-            .seen
-            .tree
-            .get(fakes::DELETE)
-            .unwrap()
-            .bounds
-            .unwrap()
-            .center();
-        let by_point = AgentAction::Click {
-            target: Target::Global(label),
-            button: MouseButton::Left,
-            count: 1,
-        };
+        // The delete button's own label, which has no name.
+        let label = world.seen.tree.get("a6").unwrap().bounds.unwrap().center();
         for action in [
             click(fakes::DELETE),
-            by_point,
+            click_at(label.x, label.y),
+            invoke(fakes::DELETE),
             click(fakes::PASSWORD),
-            typed("sudo reboot"),
-            typed("rm -rf build"),
-            typed("DROP TABLE users"),
             chord(&[], "Delete"),
             chord(&[Modifier::Ctrl], "Return"),
             chord(&[Modifier::Alt], "F4"),
+            typed("sudo reboot\n"),
+            AgentAction::Drag {
+                from: Target::AxId(fakes::SAVE.into()),
+                to: Target::AxId(fakes::DELETE.into()),
+            },
         ] {
-            assert!(needs(&action), "should confirm {action:?}");
+            assert_eq!(risk(&world, &action), Some(Ask::Yes), "{action:?}");
+        }
+        for action in [
+            blank(),
+            typed("sudo reboot"),
+            typed("rm -rf build"),
+            // The focused field is called "Email": Enter may send the form it is in.
+            chord(&[], "Return"),
+            typed("me@example.com\n"),
+            typed("me@example.com\t"),
+        ] {
+            assert_eq!(risk(&world, &action), Some(Ask::Countdown), "{action:?}");
         }
         for action in [
             click(fakes::SAVE),
+            click(fakes::EMAIL),
+            invoke(fakes::SAVE),
             typed("farm dropdown payload"),
-            chord(&[], "Return"),
+            chord(&[], "space"),
             #[cfg(not(target_os = "macos"))]
             chord(&[Modifier::Super], "Return"),
             chord(&[Modifier::Ctrl], "c"),
         ] {
-            assert!(!needs(&action), "should not confirm {action:?}");
+            assert_eq!(risk(&world, &action), None, "{action:?}");
         }
     }
 
     #[test]
-    fn unnamed_controls_take_their_contents_label_but_containers_do_not() {
+    fn keys_press_what_has_the_focus() {
         let mut world = World::new();
-        world.edit(|n| {
-            if n.id == "a6" {
-                n.name = "Delete account".into();
-            } else if n.id == fakes::DELETE || n.id == "a1" {
-                n.name.clear();
-            }
-        });
-        world.seen = world.now.clone();
-        let mut gate = SafetyGate::drive();
-        let verdict = gate.evaluate(&click(fakes::DELETE), &world.ctx());
-        assert!(
-            matches!(verdict, Verdict::NeedsConfirmation { .. }),
-            "{verdict:?}"
-        );
-        let blank = AgentAction::Click {
-            target: Target::Global(GlobalPt {
-                x: 2700.0,
-                y: 400.0,
-            }),
-            button: MouseButton::Left,
-            count: 1,
+        let on = |world: &mut World, id: &str| {
+            world.edit(|n| n.focused = n.id == id);
+            world.seen = world.now.clone();
+            [
+                chord(&[], "Return"),
+                chord(&[], " "),
+                typed(" "),
+                typed("\n"),
+            ]
+            .map(|key| risk(world, &key))
         };
-        let verdict = gate.evaluate(&blank, &world.ctx());
-        assert!(matches!(verdict, Verdict::Allow(_)), "{verdict:?}");
+        assert_eq!(on(&mut world, fakes::DELETE), [Some(Ask::Yes); 4]);
+        assert_eq!(on(&mut world, fakes::SAVE), [None; 4]);
+        assert_eq!(on(&mut world, "a1"), [Some(Ask::Countdown); 4]);
+        assert_eq!(on(&mut world, "nothing"), [Some(Ask::Countdown); 4]);
+        let search = |n: &mut AxNode| {
+            if n.id == fakes::EMAIL {
+                (n.name, n.focused) = ("Search mail".into(), true);
+            }
+        };
+        world.edit(search);
+        world.seen = world.now.clone();
+        assert_eq!(risk(&world, &typed("holiday\n")), None);
+        let more = risk(&world, &typed("holiday\nmore"));
+        assert_eq!(more, Some(Ask::Countdown));
+    }
+
+    /// A page of `nodes` as (role, name, x, y, w, h), each inside the one it names.
+    fn page(nodes: &[(&str, &str, Option<usize>, [f64; 4])]) -> World {
+        let mut world = World::new();
+        let window = world.now.window.as_ref().unwrap().bounds;
+        let nodes = nodes.iter().enumerate();
+        let nodes = nodes.map(|(i, (role, name, parent, [x, y, w, h]))| AxNode {
+            id: format!("a{i}"),
+            parent: parent.map(|p| format!("a{p}")),
+            role: (*role).into(),
+            name: (*name).into(),
+            bounds: Some(GlobalRect::new(window.x + x, window.y + y, *w, *h)),
+            actions: vec!["press".into()],
+            ..AxNode::default()
+        });
+        world.now.tree = AxTree::new(nodes.collect(), false);
+        world.seen = world.now.clone();
+        world
+    }
+
+    const WINDOW: [f64; 4] = [0.0, 0.0, 800.0, 600.0];
+
+    #[test]
+    fn posting_from_a_dialog_over_a_feed_needs_a_yes() {
+        let world = page(&[
+            ("document web", "Home", None, WINDOW),
+            ("article", "", Some(0), [0.0, 100.0, 800.0, 200.0]),
+            (
+                "static",
+                "My garden is in bloom",
+                Some(1),
+                [10.0, 110.0, 300.0, 30.0],
+            ),
+            ("dialog", "", Some(0), [100.0, 50.0, 600.0, 300.0]),
+            ("button", "Post", Some(3), [600.0, 300.0, 80.0, 30.0]),
+            (
+                "button",
+                "Everyone can answer",
+                Some(3),
+                [120.0, 300.0, 200.0, 30.0],
+            ),
+            ("button", "Close", Some(3), [110.0, 60.0, 30.0, 30.0]),
+        ]);
+        let ask = |id: &str| risk(&world, &click(id));
+        assert_eq!(ask("a4"), Some(Ask::Yes));
+        assert_eq!(ask("a5"), Some(Ask::Yes));
+        assert_eq!(ask("a6"), None);
+        // Aimed at the dialog itself, and at the post it hides.
+        assert_eq!(ask("a3"), Some(Ask::Countdown));
+        assert_eq!(ask("a2"), Some(Ask::Countdown));
+
+        let delete_dialog = page(&[
+            ("document web", "Home", None, WINDOW),
+            ("static", "Old post", Some(0), [10.0, 110.0, 300.0, 30.0]),
+            ("dialog", "Delete post?", Some(0), [0.0, 50.0, 600.0, 300.0]),
+            ("button", "Delete", Some(2), [480.0, 300.0, 80.0, 30.0]),
+            ("button", "Cancel", Some(2), [380.0, 300.0, 80.0, 30.0]),
+            ("button", "Close", Some(2), [100.0, 110.0, 120.0, 30.0]),
+        ]);
+        assert_eq!(risk(&delete_dialog, &click("a3")), Some(Ask::Yes));
+        assert_eq!(risk(&delete_dialog, &click("a4")), None);
+        // Dialog Close covering an aimed element behind it is not treated as harmless.
+        assert_eq!(risk(&delete_dialog, &click("a1")), Some(Ask::Countdown));
+    }
+
+    #[test]
+    fn a_menu_over_a_post_is_what_gets_clicked() {
+        let post = (
+            "static",
+            "We grew tomatoes",
+            Some(0),
+            [10.0, 100.0, 300.0, 200.0],
+        );
+        let plain = page(&[("document web", "Home", None, WINDOW), post]);
+        assert_eq!(risk(&plain, &click("a1")), None);
+        let covered = page(&[
+            ("document web", "Home", None, WINDOW),
+            post,
+            ("menu", "", Some(0), [0.0, 90.0, 400.0, 300.0]),
+            ("menu item", "Delete", Some(2), [0.0, 180.0, 400.0, 40.0]),
+        ]);
+        // The model saw the text, and the text is still listed.
+        assert_eq!(risk(&covered, &click("a1")), Some(Ask::Yes));
+        assert_eq!(risk(&covered, &click("a3")), Some(Ask::Yes));
+        let window = covered.now.window.as_ref().unwrap().bounds;
+        let beside = click_at(window.x + 50.0, window.y + 120.0);
+        assert_eq!(risk(&covered, &beside), Some(Ask::Countdown));
+    }
+
+    #[test]
+    fn labels_are_matched_by_whole_words_and_stories_are_not_labels() {
+        let button = |name: &str| {
+            let on = [10.0, 10.0, 200.0, 40.0];
+            let world = page(&[
+                ("document web", "Home", None, WINDOW),
+                ("button", name, Some(0), on),
+            ]);
+            risk(&world, &click("a1"))
+        };
+        for name in [
+            "Post",
+            "3 Replies. Reply",
+            "Empty Trash",
+            "Check out",
+            "ORDER NOW",
+        ] {
+            assert_eq!(button(name), Some(Ask::Yes), "{name}");
+        }
+        for name in ["Posts", "Shared with me", "Next", "Sign in", "Clear search"] {
+            assert_eq!(button(name), None, "{name}");
+        }
+        assert_eq!(button(""), Some(Ask::Countdown));
+        let link = page(&[
+            ("document web", "News", None, WINDOW),
+            (
+                "link",
+                "Why nobody wants to pay for a share of the moon",
+                Some(0),
+                [10.0, 10.0, 200.0, 40.0],
+            ),
+        ]);
+        assert_eq!(risk(&link, &click("a1")), None);
     }
 
     #[test]
     fn splitting_a_command_across_actions_does_not_hide_it() {
-        let world = World::new();
+        let mut world = World::new();
         let mut gate = SafetyGate::drive();
-        let mut ask = |a: AgentAction| gate.evaluate(&a, &world.ctx());
-        assert!(matches!(ask(typed("su")), Verdict::Allow(_)));
+        let enter = chord(&[], "Return");
         assert!(matches!(
-            ask(typed("do ls")),
-            Verdict::NeedsConfirmation { .. }
+            world.judge(&mut gate, &typed("su")),
+            Verdict::Allow(_)
         ));
-        assert!(matches!(ask(chord(&[], "Return")), Verdict::Allow(_)));
-        assert!(matches!(ask(typed("do ls")), Verdict::Allow(_)));
+        let rest = ask(&world, &mut gate, &typed("do ls"));
+        world.clock += Duration::from_secs(COUNTDOWN_SECS);
+        let verdict = world.confirm(&mut gate, rest, None);
+        assert!(matches!(verdict, Verdict::Allow(_)), "{verdict:?}");
+        // Typing it was one thing, running it is another.
+        let run = ask(&world, &mut gate, &enter);
+        assert_eq!(run.ask(), Ask::Yes);
+        let verdict = world.confirm(&mut gate, run, Some(Answer::Yes(world.clock + TOO_SOON)));
+        assert!(matches!(verdict, Verdict::Allow(_)), "{verdict:?}");
+        let typed = world.judge(&mut gate, &typed("do ls"));
+        assert!(matches!(typed, Verdict::Allow(_)), "{typed:?}");
     }
 
     #[test]
     fn background_confirms_destructive_invokes_too() {
         let mut world = World::new();
         let mut gate = SafetyGate::background(APP);
-        let verdict = gate.evaluate(&invoke(fakes::DELETE), &world.ctx());
+        let verdict = world.judge(&mut gate, &invoke(fakes::DELETE));
         assert!(
             matches!(verdict, Verdict::NeedsConfirmation { .. }),
             "{verdict:?}"
         );
         world.armed.clear();
-        let verdict = gate.evaluate(&invoke(fakes::DELETE), &world.ctx());
+        let verdict = world.judge(&mut gate, &invoke(fakes::DELETE));
         assert_eq!(verdict, Verdict::Refuse(Refusal::NoStopChannel));
     }
 
     #[test]
     fn stale_targets_are_refused() {
-        let stale = |world: &World, action: &AgentAction| match SafetyGate::drive()
-            .evaluate(action, &world.ctx())
+        let stale = |world: &World, action: &AgentAction| match world
+            .judge(&mut SafetyGate::drive(), action)
         {
             Verdict::Refuse(Refusal::Stale(why)) => why,
             other => panic!("{other:?}"),
@@ -893,7 +1406,7 @@ mod tests {
         video.seen.note_movement(later.clone());
         assert_eq!(stale(&video, &click(fakes::SAVE)), Stale::Tile);
         video.now.note_movement(later);
-        let on_video = SafetyGate::drive().evaluate(&click(fakes::SAVE), &video.ctx());
+        let on_video = video.judge(&mut SafetyGate::drive(), &click(fakes::SAVE));
         assert!(matches!(on_video, Verdict::Allow(_)), "{on_video:?}");
         let by_point = AgentAction::Click {
             target: Target::Global(save),
@@ -930,7 +1443,7 @@ mod tests {
         popup.now.note_movement(beside(popup.now.frame(), 8));
         assert!(popup.seen.moves() && popup.now.moves());
         assert_eq!(stale(&popup, &click(fakes::SAVE)), Stale::Tile);
-        let elsewhere = SafetyGate::drive().evaluate(&click(fakes::EMAIL), &repainted.ctx());
+        let elsewhere = repainted.judge(&mut SafetyGate::drive(), &click(fakes::EMAIL));
         assert!(matches!(elsewhere, Verdict::Allow(_)), "{elsewhere:?}");
     }
 
@@ -946,7 +1459,7 @@ mod tests {
             count: 1,
         };
         assert_eq!(
-            SafetyGate::drive().evaluate(&off, &world.ctx()),
+            world.judge(&mut SafetyGate::drive(), &off),
             Verdict::Refuse(Refusal::Stale(Stale::OffDisplay))
         );
     }

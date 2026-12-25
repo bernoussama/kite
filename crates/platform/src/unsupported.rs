@@ -1,6 +1,6 @@
 //! Traits that answer every call with an explicit "not supported yet".
 
-use kite_core::coords::DisplayRect;
+use kite_core::coords::{DisplayRect, GlobalPt};
 use kite_core::os::*;
 use kite_core::safety::Permit;
 use kite_core::screen_graph::{AxTree, Frame, ProcessRef, WindowIdentity};
@@ -27,10 +27,16 @@ impl ScreenCapture for Unsupported {
     fn window(&mut self, _: WindowQuery) -> Result<Option<WindowIdentity>> {
         self.err("window lookup")
     }
+    fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
+        self.err("window lookup")
+    }
 }
 
 impl Accessibility for Unsupported {
     fn snapshot(&mut self, _: &WindowIdentity) -> Result<AxTree> {
+        self.err("accessibility")
+    }
+    fn hit(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<AxTree> {
         self.err("accessibility")
     }
     fn perform(&mut self, _: Permit<AxOp>, _: ProcessRef) -> Result<()> {

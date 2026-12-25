@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Ask any running Kite to stop, by touching `~/.config/kite/stop`.
 pub fn request_stop() -> Result<PathBuf> {
@@ -49,6 +49,25 @@ const DOUBLE_TAP: Duration = Duration::from_millis(500);
 struct Takeover {
     policy: TakeoverPolicy,
     last_escape: Option<Duration>,
+    question: Question,
+}
+
+/// How long the mouse must rest after an answer before moving it is a takeover again.
+const RESTED: Duration = Duration::from_millis(300);
+/// A hand that has not come to rest by then wants the mouse back.
+const RESTLESS: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    None,
+    /// The user is answering: only the emergency double Escape stops.
+    Open,
+    /// They answered at `since`, and the pointer last moved at `moved`. A key or a button
+    /// already stops; so does moving on until `RESTLESS`.
+    Over {
+        since: Instant,
+        moved: Instant,
+    },
 }
 
 impl Takeover {
@@ -65,13 +84,30 @@ impl Takeover {
     }
 
     fn event(&mut self, time: Duration, kind: u16, code: u16, value: i32) -> bool {
+        let dropped = (kind, code) == (EV_SYN, SYN_DROPPED);
+        let moved_on = match &mut self.question {
+            // Only a moving mouse overflows, and that is how the user gets to the answer.
+            Question::Open if dropped => Some(false),
+            Question::Over { since, moved } if dropped || kind == EV_REL => {
+                *moved = Instant::now();
+                Some(moved.duration_since(*since) > RESTLESS)
+            }
+            _ => None,
+        };
+        if let Some(moved_on) = moved_on {
+            return moved_on && self.policy == TakeoverPolicy::AnyInput;
+        }
         // Events were lost, and one of them may have been the stop.
-        if (kind, code) == (EV_SYN, SYN_DROPPED) {
+        if dropped {
             return true;
         }
         // Releases do not count: the key that launched a run comes up after it starts.
         let pressed = kind == EV_KEY && value == 1;
-        match self.policy {
+        let policy = match self.question {
+            Question::Open => TakeoverPolicy::DoubleEscape,
+            _ => self.policy,
+        };
+        match policy {
             TakeoverPolicy::AnyInput => pressed || kind == EV_REL,
             TakeoverPolicy::DoubleEscape if pressed => {
                 let last = self.last_escape.take();
@@ -83,6 +119,30 @@ impl Takeover {
             }
             TakeoverPolicy::DoubleEscape => false,
         }
+    }
+
+    /// Call after reading what the devices had to say so far.
+    fn end_question(&mut self) -> bool {
+        let now = Instant::now();
+        match self.question {
+            Question::None => return true,
+            Question::Open => {
+                self.question = Question::Over {
+                    since: now,
+                    moved: now,
+                }
+            }
+            Question::Over { moved, .. } if now.duration_since(moved) >= RESTED => {
+                self.question = Question::None;
+                return true;
+            }
+            Question::Over { .. } => {}
+        }
+        // Nothing to rest from.
+        if self.policy == TakeoverPolicy::DoubleEscape {
+            self.question = Question::None;
+        }
+        self.question == Question::None
     }
 }
 
@@ -163,6 +223,7 @@ impl LinuxStop {
             takeover: Takeover {
                 policy,
                 last_escape: None,
+                question: Question::None,
             },
             fired: None,
         }
@@ -257,6 +318,24 @@ impl StopMonitor for LinuxStop {
         }
         self.fired
     }
+
+    fn any_input_stops(&self) -> bool {
+        !self.devices.is_empty()
+            && self.takeover.policy == TakeoverPolicy::AnyInput
+            && self.takeover.question == Question::None
+    }
+
+    fn begin_question(&mut self) {
+        // What the user did before it was asked still counts.
+        self.poll();
+        self.takeover.question = Question::Open;
+    }
+
+    fn end_question(&mut self) -> bool {
+        // What they did while answering does not.
+        self.poll();
+        self.takeover.end_question()
+    }
 }
 
 #[cfg(test)]
@@ -270,10 +349,7 @@ mod tests {
             file: watch(file),
             signal: None,
             devices: Vec::new(),
-            takeover: Takeover {
-                policy: TakeoverPolicy::AnyInput,
-                last_escape: None,
-            },
+            takeover: takeover(TakeoverPolicy::AnyInput),
             fired: None,
         }
     }
@@ -350,27 +426,57 @@ mod tests {
         assert_eq!(stop.poll(), Some(StopChannel::Signal));
     }
 
+    fn takeover(policy: TakeoverPolicy) -> Takeover {
+        Takeover {
+            policy,
+            last_escape: None,
+            question: Question::None,
+        }
+    }
+
+    fn raw(events: &[(u64, u16, u16, i32)]) -> Vec<u8> {
+        let bytes = events.iter().flat_map(|&(ms, kind, code, value)| {
+            let mut e = Vec::new();
+            e.extend((ms / 1000).to_ne_bytes());
+            e.extend((ms % 1000 * 1000).to_ne_bytes());
+            e.extend(kind.to_ne_bytes());
+            e.extend(code.to_ne_bytes());
+            e.extend(value.to_ne_bytes());
+            e
+        });
+        bytes.collect()
+    }
+
+    #[test]
+    fn answering_a_question_is_no_takeover_and_moving_on_after_it_is() {
+        let mut user = takeover(TakeoverPolicy::AnyInput);
+        let motion = raw(&[(0, EV_REL, 0, 3)]);
+        let press = raw(&[(0, EV_KEY, 272, 1)]);
+        user.question = Question::Open;
+        assert!(!user.feed(&motion) && !user.feed(&press));
+        assert!(!user.feed(&raw(&[(0, EV_SYN, SYN_DROPPED, 0)])));
+        let esc = |ms| (ms, EV_KEY, KEY_ESC, 1);
+        assert!(user.feed(&raw(&[esc(900), esc(1200)])));
+
+        // The hand that answered may still move, but not press anything.
+        assert!(!user.end_question());
+        assert!(!user.feed(&motion) && !user.end_question());
+        assert!(user.feed(&press));
+        std::thread::sleep(RESTED);
+        assert!(user.end_question());
+        assert!(user.feed(&motion));
+
+        let long_ago = Instant::now() - RESTLESS - Duration::from_millis(1);
+        user.question = Question::Over {
+            since: long_ago,
+            moved: long_ago,
+        };
+        assert!(user.feed(&motion));
+    }
+
     #[test]
     fn takeover_policies() {
-        let run = |policy, events: &[(u64, u16, u16, i32)]| {
-            let mut takeover = Takeover {
-                policy,
-                last_escape: None,
-            };
-            let bytes: Vec<u8> = events
-                .iter()
-                .flat_map(|&(ms, kind, code, value)| {
-                    let mut e = Vec::new();
-                    e.extend((ms / 1000).to_ne_bytes());
-                    e.extend((ms % 1000 * 1000).to_ne_bytes());
-                    e.extend(kind.to_ne_bytes());
-                    e.extend(code.to_ne_bytes());
-                    e.extend(value.to_ne_bytes());
-                    e
-                })
-                .collect();
-            takeover.feed(&bytes)
-        };
+        let run = |policy, events: &[(u64, u16, u16, i32)]| takeover(policy).feed(&raw(events));
         use TakeoverPolicy::{AnyInput, DoubleEscape};
         let (enter, a) = (28, 30);
         assert!(!run(AnyInput, &[(0, EV_KEY, enter, 0), (0, EV_SYN, 0, 0)]));

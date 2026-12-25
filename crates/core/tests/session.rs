@@ -1,12 +1,15 @@
 //! End to end over the fake seams: observe, gate, dispatch.
 
 use kite_core::action::{AgentAction, MouseButton, Target};
+use kite_core::coords::{DisplayRect, GlobalPt};
 use kite_core::fakes::*;
-use kite_core::os::{AxOp, InputOp, StopChannel};
-use kite_core::safety::{Refusal, SafetyGate};
-use kite_core::screen_graph::Stale;
+use kite_core::os::{AxOp, InputOp, Result, ScreenCapture, StopChannel, WindowQuery};
+use kite_core::safety::{Answer, Refusal, SafetyGate, TOO_SOON};
+use kite_core::screen_graph::{Frame, Stale, WindowIdentity};
 use kite_core::session::{Outcome, Session};
-use std::time::{Duration, Instant};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Instant;
 
 struct Rig {
     session: Session,
@@ -77,13 +80,12 @@ fn stopping_a_countdown_cancels_it_at_once() {
     };
 
     rig.stop.0.borrow_mut().fired = Some(StopChannel::StopFile);
-    let start = Instant::now();
-    let outcome = rig.session.confirm(ticket, &seen).unwrap();
+    let outcome = rig.session.confirm(ticket, &seen, &mut || None).unwrap();
     assert_eq!(
         outcome,
         Outcome::Refused(Refusal::Stopped(StopChannel::StopFile))
     );
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(rig.stop.0.borrow().ignored < 5, "it waited on");
     assert!(rig.input.0.borrow().is_empty());
 }
 
@@ -144,4 +146,76 @@ fn a_chosen_display_is_captured_while_it_is_connected() {
     };
     assert_eq!(shown("eDP-1"), "eDP-1");
     assert_eq!(shown("unplugged"), "DP-1", "the window's own");
+}
+
+/// Click delete and answer the question with `answer`.
+fn delete(rig: &mut Rig, answer: &mut dyn FnMut() -> Option<Answer>) -> Outcome {
+    let seen = rig.session.observe().unwrap();
+    let outcome = rig.session.step(&click(DELETE), &seen).unwrap();
+    let Outcome::NeedsConfirmation { ticket, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    rig.session.confirm(ticket, &seen, answer).unwrap()
+}
+
+#[test]
+fn using_the_computer_during_a_question_is_neither_a_yes_nor_a_stop() {
+    for said in [Answer::No, Answer::Yes(Instant::now() + 2 * TOO_SOON)] {
+        let mut rig = rig(SafetyGate::drive());
+        let stop = rig.stop.clone();
+        let mut asked = 0;
+        let outcome = delete(&mut rig, &mut || {
+            stop.touch();
+            asked += 1;
+            (asked > 5).then_some(said)
+        });
+        assert_eq!(asked, 6);
+        let yes = said != Answer::No;
+        let expected = if yes {
+            Outcome::Executed
+        } else {
+            Outcome::Refused(Refusal::NotApproved)
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(rig.input.0.borrow().len(), usize::from(yes));
+        // From here on it is a takeover again, whatever the answer was.
+        rig.stop.touch();
+        assert!(rig.stop.0.borrow().fired.is_some());
+    }
+}
+
+/// The user moves the mouse whenever Kite looks at the screen after they answered.
+struct Restless(FakeScreenCapture, FakeStopMonitor, Rc<Cell<bool>>);
+
+impl ScreenCapture for Restless {
+    fn displays(&mut self) -> Result<Vec<DisplayRect>> {
+        self.0.displays()
+    }
+    fn window(&mut self, query: WindowQuery) -> Result<Option<WindowIdentity>> {
+        self.0.window(query)
+    }
+    fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<bool> {
+        self.0.covered(window, at)
+    }
+    fn capture(&mut self, display: &DisplayRect) -> Result<Frame> {
+        if self.2.get() {
+            self.1.touch();
+        }
+        self.0.capture(display)
+    }
+}
+
+#[test]
+fn input_between_the_yes_and_the_action_still_stops_the_run() {
+    let mut rig = rig(SafetyGate::drive());
+    let answered = Rc::new(Cell::new(false));
+    let restless = Restless(rig.screen.clone(), rig.stop.clone(), answered.clone());
+    rig.session.platform.capture = Box::new(restless);
+    let outcome = delete(&mut rig, &mut || {
+        answered.set(true);
+        Some(Answer::Yes(Instant::now() + TOO_SOON))
+    });
+    let stopped = Refusal::Stopped(StopChannel::PhysicalInput);
+    assert_eq!(outcome, Outcome::Refused(stopped));
+    assert!(rig.input.0.borrow().is_empty());
 }

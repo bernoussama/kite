@@ -40,4 +40,60 @@ impl StopMonitor for Guarded {
         }
         self.others.poll()
     }
+
+    fn any_input_stops(&self) -> bool {
+        self.others.any_input_stops()
+    }
+
+    fn begin_question(&mut self) {
+        self.others.begin_question();
+    }
+
+    fn end_question(&mut self) -> bool {
+        self.others.end_question()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct Fake(Arc<AtomicBool>, bool);
+
+    impl StopMonitor for Fake {
+        fn armed(&self) -> Vec<StopChannel> {
+            vec![StopChannel::PhysicalInput]
+        }
+        fn poll(&mut self) -> Option<StopChannel> {
+            None
+        }
+        fn any_input_stops(&self) -> bool {
+            self.1 && !self.0.load(Ordering::SeqCst)
+        }
+        fn begin_question(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn end_question(&mut self) -> bool {
+            self.0.store(false, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn guard_forwards_question_state_and_still_stops_during_a_question() {
+        let asking = Arc::new(AtomicBool::new(false));
+        let switch = StopSwitch::default();
+        let mut guarded = switch.guard(Box::new(Fake(asking.clone(), true)));
+        assert!(guarded.any_input_stops());
+        guarded.begin_question();
+        assert!(asking.load(Ordering::SeqCst));
+        assert!(!guarded.any_input_stops());
+        assert_eq!(guarded.poll(), None);
+        switch.stop();
+        assert_eq!(guarded.poll(), Some(StopChannel::User));
+        assert!(guarded.end_question());
+        assert!(!asking.load(Ordering::SeqCst));
+        assert!(guarded.any_input_stops());
+    }
 }

@@ -2,7 +2,7 @@
 
 use async_io::Timer;
 use futures_util::future::{Either, join, join_all, join3, select};
-use kite_core::coords::GlobalRect;
+use kite_core::coords::{GlobalPt, GlobalRect};
 use kite_core::os::{Accessibility, AxOp, PlatformError, Result};
 use kite_core::safety::Permit;
 use kite_core::screen_graph::{AxNode, AxTree, ProcessRef, WindowIdentity};
@@ -25,6 +25,7 @@ const MAX_NODES: usize = 1500;
 /// Elements queried at once.
 const BATCH: usize = 32;
 const MAX_TEXT: i32 = 500;
+const MAX_ACTIONS: i32 = 16;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -40,7 +41,12 @@ const STATE_ACTIVE: u32 = 1;
 const STATE_EDITABLE: u32 = 7;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SHOWING: u32 = 25;
+const STATE_VISIBLE: u32 = 30;
 const COORDS_WINDOW: u32 = 1;
+/// How far a hit test goes down or up. Pages nest deeply, but not this deeply.
+const MAX_DEPTH: usize = 128;
+/// AT-SPI's way to say "no such element".
+const NOTHING: &str = "/org/a11y/atspi/null";
 
 /// Read a process's identity from `/proc`.
 pub(super) fn process(pid: u32) -> Option<ProcessRef> {
@@ -316,10 +322,19 @@ impl AtSpi {
                     truncated = true;
                     continue;
                 };
-                // An element already reached by another path is not visited twice.
-                let Some((mut node, element, kids)) = found else {
-                    continue;
+                let (mut node, element, kids) = match found {
+                    Found::Node(found) => *found,
+                    Found::Passed { kids, secret } => {
+                        queue.extend(kids.into_iter().map(|at| Visit {
+                            at,
+                            parent: visit.parent.clone(),
+                            secret_parent: secret,
+                        }));
+                        continue;
+                    }
+                    Found::Hidden => continue,
                 };
+                // An element already reached by another path is not visited twice.
                 if self.ids.contains_key(&visit.at) {
                     continue;
                 }
@@ -338,6 +353,74 @@ impl AtSpi {
             }
         }
         Ok((nodes, truncated))
+    }
+
+    /// The element on top at a point of the window, and each one around it. An element the
+    /// snapshot lists keeps its id.
+    async fn top(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<Vec<AxNode>> {
+        let deadline = Instant::now() + TOTAL;
+        let limits = (PER_CALL, deadline);
+        let bus = self.bus(deadline).await?;
+        let point = (
+            (at.x - window.bounds.x) as i32,
+            (at.y - window.bounds.y) as i32,
+            COORDS_WINDOW,
+        );
+        let roots = window_roots(&bus, window, deadline).await?;
+        let [root] = roots.as_slice() else {
+            let why = "the app does not say which of its windows this is";
+            return Err(PlatformError::Unavailable(why.into()));
+        };
+        let mut top = root.clone();
+        // Some toolkits answer with the innermost element, others one level at a time.
+        for _ in 0..MAX_DEPTH {
+            let ask = call::<_, Ref>(
+                &bus,
+                &top,
+                COMPONENT,
+                "GetAccessibleAtPoint",
+                &point,
+                limits,
+            );
+            match ask.await {
+                Ok(next) if next != top && next.1.as_str() != NOTHING => top = next,
+                Ok(_) => break,
+                // An element without a place of its own has nothing further to say.
+                Err(_) if top != *root && Instant::now() < deadline => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut nodes = Vec::new();
+        let mut next = top;
+        for _ in 0..MAX_DEPTH {
+            let visit = Visit {
+                at: next.clone(),
+                parent: None,
+                secret_parent: false,
+            };
+            let (mut node, ..) = match read_node(&bus, &visit, window, deadline).await? {
+                Found::Node(node) => *node,
+                Found::Passed { .. } | Found::Hidden => unreachable!("a visit without a parent"),
+            };
+            node.id = self.ids.get(&next).cloned().unwrap_or_else(|| {
+                self.issued += 1;
+                format!("a{}", self.issued)
+            });
+            nodes.push(node);
+            if next == *root {
+                // Now each is known to be in the next.
+                let around: Vec<_> = nodes.iter().skip(1).map(|n| n.id.clone()).collect();
+                for (node, around) in nodes.iter_mut().zip(around) {
+                    node.parent = Some(around);
+                }
+                return Ok(nodes);
+            }
+            let parent = property(&bus, &next, ACCESSIBLE, "Parent", limits).await?;
+            next = Ref::try_from(parent)
+                .map_err(|e| PlatformError::Unavailable(format!("AT-SPI: {e}")))?;
+        }
+        let why = "what is there is not part of the window";
+        Err(PlatformError::Unavailable(why.into()))
     }
 
     async fn write(&mut self, op: AxOp, process: ProcessRef) -> Result<()> {
@@ -458,10 +541,17 @@ async fn window_roots(
     Ok(if active.is_empty() { tops } else { active })
 }
 
+/// One at a time: browsers leave the names out of `GetActions`. An action keeps its place in
+/// the list, which is what it is called by, even without a name.
 async fn actions(bus: &Connection, at: &Ref, limits: (Duration, Instant)) -> Result<Vec<String>> {
-    let all: Vec<(String, String, String)> =
-        call(bus, at, ACTION, "GetActions", &(), limits).await?;
-    Ok(all.into_iter().map(|(name, _, _)| name).collect())
+    let count = property(bus, at, ACTION, "NActions", limits).await?;
+    let count = i32::try_from(count).unwrap_or_default().min(MAX_ACTIONS);
+    let names = (0..count).map(|i| async move {
+        call(bus, at, ACTION, "GetName", &(i), limits)
+            .await
+            .unwrap_or_default()
+    });
+    Ok(join_all(names).await)
 }
 
 async fn value(
@@ -485,9 +575,37 @@ async fn value(
     }
 }
 
-type Found = Option<(AxNode, Element, Vec<Ref>)>;
+enum Found {
+    Node(Box<(AxNode, Element, Vec<Ref>)>),
+    /// A box without a size of its own, which can hold things that are on the screen.
+    Passed {
+        kids: Vec<Ref>,
+        secret: bool,
+    },
+    Hidden,
+}
 
-/// Read one element. `None` when it is not on screen.
+/// Documents that are not showing are other tabs, and must stay out.
+fn is_document(role: u32) -> bool {
+    role == 82 || (92..=96).contains(&role)
+}
+
+/// Dialogs and alerts. What is in one depends on it, whatever size it says it has.
+fn is_dialog(role: u32) -> bool {
+    [2, 9, 16, 19, 22].contains(&role)
+}
+
+/// Position in the window, and size.
+async fn extents(
+    bus: &Connection,
+    at: &Ref,
+    limits: (Duration, Instant),
+) -> Option<(i32, i32, i32, i32)> {
+    let area = call(bus, at, COMPONENT, "GetExtents", &(COORDS_WINDOW), limits);
+    area.await.ok()
+}
+
+/// Read one element, unless it is not on the screen.
 async fn read_node(
     bus: &Connection,
     visit: &Visit,
@@ -496,17 +614,24 @@ async fn read_node(
 ) -> Result<Found> {
     let (at, limits) = (&visit.at, (PER_CALL, deadline));
     let header = header(bus, at, limits).await?;
-    if visit.parent.is_some() && !has_state(&header.states, STATE_SHOWING) {
-        return Ok(None);
+    let hidden = visit.parent.is_some() && !has_state(&header.states, STATE_SHOWING);
+    // Pages hang menus and dialogs from boxes of no height, which then count as off screen.
+    if hidden && (!has_state(&header.states, STATE_VISIBLE) || is_document(header.role)) {
+        return Ok(Found::Hidden);
     }
     let secret = header.secret || visit.secret_parent;
-    let has = |interface: &str| header.interfaces.iter().any(|i| i == interface);
-    let place = async {
-        if !has(COMPONENT) {
-            return None;
+    if hidden {
+        let area = extents(bus, at, limits).await;
+        if area.is_some_and(|(_, _, w, h)| w > 0 && h > 0) {
+            return Ok(Found::Hidden);
         }
-        let area = call(bus, at, COMPONENT, "GetExtents", &(COORDS_WINDOW), limits);
-        let (x, y, w, h): (i32, i32, i32, i32) = area.await.ok()?;
+        if !is_dialog(header.role) {
+            let kids = children(bus, at, deadline).await?;
+            return Ok(Found::Passed { kids, secret });
+        }
+    }
+    let has = |interface: &str| header.interfaces.iter().any(|i| i == interface);
+    let bounds = |(x, y, w, h): (i32, i32, i32, i32)| {
         let origin = window.bounds;
         (w > 0 && h > 0).then(|| {
             GlobalRect::new(
@@ -532,8 +657,15 @@ async fn read_node(
             value(bus, at, &header, limits).await
         }
     };
+    let place = async {
+        if has(COMPONENT) {
+            extents(bus, at, limits).await
+        } else {
+            None
+        }
+    };
     let role = call::<_, String>(bus, at, ACCESSIBLE, "GetRoleName", &(), limits);
-    let ((bounds, verbs, text), (role, kids)) = join(
+    let ((area, verbs, text), (role, kids)) = join(
         join3(place, verbs, text),
         join(role, children(bus, at, deadline)),
     )
@@ -549,7 +681,7 @@ async fn read_node(
         role: role?,
         name: name.clone(),
         value: text.filter(|t| !t.is_empty()),
-        bounds,
+        bounds: area.and_then(bounds),
         actions: verbs.into_iter().filter(|a| !a.is_empty()).collect(),
         focused: has_state(&header.states, STATE_FOCUSED),
         editable: has_state(&header.states, STATE_EDITABLE),
@@ -561,7 +693,7 @@ async fn read_node(
         name,
         secret,
     };
-    Ok(Some((node, element, kids?)))
+    Ok(Found::Node(Box::new((node, element, kids?))))
 }
 
 impl Accessibility for AtSpi {
@@ -575,6 +707,10 @@ impl Accessibility for AtSpi {
         }
         let (nodes, truncated) = walked.unwrap_or((Vec::new(), true));
         Ok(AxTree::new(nodes, truncated))
+    }
+
+    fn hit(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<AxTree> {
+        zbus::block_on(self.top(window, at)).map(|nodes| AxTree::new(nodes, false))
     }
 
     fn perform(&mut self, permit: Permit<AxOp>, process: ProcessRef) -> Result<()> {

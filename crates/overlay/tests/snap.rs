@@ -25,9 +25,33 @@ fn check(scene: &str, dir: &Path) {
         "hud-orb-heard" => &["Open the settings", "Thinking", "Open Kite"],
         "hud-orb-reply" | "hud-orb-reply-top" => &["shown only once", "Dismiss", "Open Kite"],
         "hud-orb-error" => &["did not answer in time", "Dismiss"],
-        "hud-orb-countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Open Kite"],
+        "hud-orb-countdown" => &[
+            "Running in 5",
+            "Cancel (Super+Alt+Escape)",
+            "Move the mouse or press any key to stop.",
+            "Open Kite",
+        ],
+        "hud-orb-approval" => &[
+            "Allow this? (60s)",
+            "Delete account",
+            "No answer cancels it.",
+            "Don't run",
+            "Allow",
+            "Open Kite",
+        ],
         "guide-and-ink" => &["Check this first", "#1", "#2", "agent-cursor"],
-        "countdown" => &["Running in 5", "Cancel (Super+Alt+Escape)", "Run Now"],
+        "countdown" => &[
+            "Running in 5",
+            "Cancel (Super+Alt+Escape)",
+            "Move the mouse or press any key to stop.",
+        ],
+        "approval" => &[
+            "Allow this? (60s)",
+            "Delete account",
+            "No answer cancels it.",
+            "Don't run",
+            "Allow",
+        ],
         // "luna" is typed, so the other models are not shown.
         "settings-models" => &["OpenCode", "opencode-go/gpt-6-luna", "Extra high"],
         "settings" => &[
@@ -54,6 +78,9 @@ fn check(scene: &str, dir: &Path) {
     let tree = std::fs::read_to_string(&tree).unwrap();
     for text in expected {
         assert!(tree.contains(text), "{scene} should show {text:?}");
+    }
+    if matches!(scene, "countdown" | "hud-orb-countdown") {
+        assert!(!tree.contains("Run Now"), "{scene} must not show Run Now");
     }
 }
 

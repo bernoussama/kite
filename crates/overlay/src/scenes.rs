@@ -15,7 +15,7 @@ use kite_core::screen_graph::{AxNode, AxTree, Frame, ScreenSnapshot, TileGrid};
 use rune::{App, AppSpec, Color, Cx, El, col, el, text};
 use std::sync::Arc;
 
-pub const SCENES: [&str; 13] = [
+pub const SCENES: [&str; 15] = [
     "hud-bar",
     "hud-bar-top",
     "hud-orb",
@@ -25,8 +25,10 @@ pub const SCENES: [&str; 13] = [
     "hud-orb-reply-top",
     "hud-orb-error",
     "hud-orb-countdown",
+    "hud-orb-approval",
     "guide-and-ink",
     "countdown",
+    "approval",
     "settings",
     "settings-models",
 ];
@@ -94,6 +96,16 @@ pub fn render(scene: &str, flags: &[String]) -> Result<(), String> {
         "countdown" => {
             hub.change(|ui| ui.stop_keys.push("Super+Alt+Escape".into()));
             hub.change(countdown);
+            hud_app(hub).args(flags.to_vec()).try_run()
+        }
+        "hud-orb-approval" => {
+            hub.change(heard);
+            hub.change(approval);
+            hub.dispatch(UiMsg::SetForm(HudForm::Orb));
+            hud_app(hub).args(flags.to_vec()).try_run()
+        }
+        "approval" => {
+            hub.change(approval);
             hud_app(hub).args(flags.to_vec()).try_run()
         }
         "guide-and-ink" => {
@@ -180,14 +192,20 @@ fn bar(ui: &mut UiState) {
     ui.update(UiMsg::SetMode(RunMode::Drive));
     ui.update(UiMsg::ToggleLog);
     for event in [
-        RunEvent::ActionExecuted(AgentAction::Click {
-            target: Target::Global(GlobalPt { x: 0.0, y: 0.0 }),
-            button: Default::default(),
-            count: 1,
-        }),
-        RunEvent::ActionExecuted(AgentAction::TypeText {
-            text: "me@example.com".into(),
-        }),
+        RunEvent::ActionExecuted(
+            AgentAction::Click {
+                target: Target::Global(GlobalPt { x: 0.0, y: 0.0 }),
+                button: Default::default(),
+                count: 1,
+            },
+            Vec::new(),
+        ),
+        RunEvent::ActionExecuted(
+            AgentAction::TypeText {
+                text: "me@example.com".into(),
+            },
+            Vec::new(),
+        ),
         RunEvent::Done("Updated the email address.".into()),
     ] {
         ui.apply_run_event(&event);
@@ -215,7 +233,16 @@ fn countdown(ui: &mut UiState) {
     ui.update(UiMsg::SetMode(RunMode::Drive));
     ui.apply_run_event(&RunEvent::CountdownStarted {
         secs: 5,
-        reason: "\"Delete account\" looks destructive and may not be undoable.".into(),
+        reason: "Kite cannot tell what this is: only a frame".into(),
+        input_stops: true,
+    });
+}
+
+fn approval(ui: &mut UiState) {
+    ui.update(UiMsg::SetMode(RunMode::Drive));
+    ui.apply_run_event(&RunEvent::ApprovalAsked {
+        secs: 60,
+        reason: "This presses button \"Delete account\".".into(),
     });
 }
 

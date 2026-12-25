@@ -13,6 +13,7 @@ use kite_core::coords::DisplayRect;
 use kite_core::os::{
     Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowQuery,
 };
+use kite_core::safety::Answer;
 use kite_core::screen_graph::{Frame, ProcessRef, WindowIdentity};
 use kite_core::session::Session;
 use kite_overlay::state::HudForm;
@@ -21,8 +22,8 @@ use kite_platform::TakeoverPolicy;
 use kite_platform::hotkeys::{Chord, HotkeyEvent, Hotkeys};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,7 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
         displays,
         fake: args.fake,
         stop: StopSwitch::default(),
+        answer: AnswerBox::default(),
         conversation: Conversation::default(),
     };
     thread::spawn(move || kite.serve(intents));
@@ -80,6 +82,25 @@ fn share_controls(
     }
 }
 
+/// One run's answer to a question about a risky action. Every run gets a fresh one so a late
+/// click cannot answer the next run's question.
+#[derive(Clone, Default)]
+struct AnswerBox(Arc<Mutex<Option<Answer>>>);
+
+impl AnswerBox {
+    fn say(&self, answer: Answer) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+    }
+
+    fn take(&self) -> Option<Answer> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 struct Kite {
     ui: OverlayController,
     hotkeys: Arc<Option<Hotkeys<Key>>>,
@@ -89,24 +110,27 @@ struct Kite {
     fake: bool,
     /// The latest run's.
     stop: StopSwitch,
+    answer: AnswerBox,
     conversation: Conversation,
 }
 
 impl Kite {
     fn begin(&mut self, display: Option<String>) -> Run {
         self.stop = StopSwitch::default();
+        self.answer = AnswerBox::default();
         Run {
             ui: self.ui.clone(),
             hotkeys: self.hotkeys.clone(),
             config: self.config.clone(),
             stop: self.stop.clone(),
+            answer: self.answer.clone(),
             display,
             fake: self.fake,
             conversation: self.conversation.clone(),
         }
     }
 
-    /// Nothing here may block: Stop and Cancel arrive through the same queue.
+    /// Nothing here may block: Stop, Cancel and approvals arrive through the same queue.
     fn serve(mut self, intents: Receiver<UserIntent>) {
         let voice = voice::start(self.ui.clone());
         self.listen_always(&voice, false);
@@ -117,8 +141,8 @@ impl Kite {
                     thread::spawn(move || run.perform(request));
                 }
                 UserIntent::Stop | UserIntent::CancelCountdown => self.stop.stop(),
-                // Approval changes nothing: the gate holds the action until its countdown ends.
-                UserIntent::ApproveCountdown => {}
+                UserIntent::AllowAction => self.answer.say(Answer::Yes(Instant::now())),
+                UserIntent::DenyAction => self.answer.say(Answer::No),
                 UserIntent::Voice(on) => {
                     let _ = voice.send(if on {
                         Listen::Start(self.config.stt.clone(), self.config.microphone.clone())
@@ -277,6 +301,7 @@ struct Run {
     hotkeys: Arc<Option<Hotkeys<Key>>>,
     config: BrainConfig,
     stop: StopSwitch,
+    answer: AnswerBox,
     display: Option<String>,
     fake: bool,
     conversation: Conversation,
@@ -344,14 +369,19 @@ impl Run {
         };
         let mut session = Session::new(platform, gate).on_display(self.display.clone());
         let report = |event: RunEvent| {
+            if matches!(event, RunEvent::ApprovalAsked { .. }) {
+                self.answer.clear();
+            }
             if let RunEvent::Observed(snapshot) = &event {
                 self.ui.see(snapshot.clone());
             }
             self.ui.apply_run_event(&event);
         };
+        let answers = self.answer.clone();
         // The runner reports its own errors as events.
         let _ = AgentRunner::new(provider, config)
             .in_conversation(self.conversation.clone())
+            .answered_by(Box::new(move || answers.take()))
             .run(&mut session, request, report);
         Ok(())
     }
@@ -405,6 +435,14 @@ impl ScreenCapture for WithoutKite {
     fn window(&mut self, query: WindowQuery) -> OsResult<Option<WindowIdentity>> {
         self.screen.window(query)
     }
+
+    fn covered(
+        &mut self,
+        window: &WindowIdentity,
+        at: kite_core::coords::GlobalPt,
+    ) -> OsResult<bool> {
+        self.screen.covered(window, at)
+    }
 }
 
 #[cfg(test)]
@@ -412,17 +450,29 @@ mod tests {
     use super::*;
     use kite_brain::provider::ScriptedFakeProvider;
     use kite_core::action::{AgentAction, Target};
-    use kite_core::fakes::{self, DELETE, FakeInputInjector, FakeScreenCapture, SAVE};
-    use kite_core::safety::COUNTDOWN_SECS;
+    use kite_core::coords::GlobalPt;
+    use kite_core::fakes::{
+        self, DELETE, FakeInputInjector, FakeScreenCapture, FakeStopMonitor, SAVE,
+    };
+    use kite_core::safety::{COUNTDOWN_SECS, TOO_SOON};
 
     struct Rig {
         ui: OverlayController,
         run: Run,
         input: FakeInputInjector,
+        stop: FakeStopMonitor,
         platform: Platform,
         memory: tempfile::TempDir,
         // Nothing shows it, but the overlay's handles need it alive.
         _app: OverlayApp,
+    }
+
+    /// An unknown point inside the fake window with no control on it.
+    fn blank() -> Target {
+        Target::Global(GlobalPt {
+            x: 2700.0,
+            y: 400.0,
+        })
     }
 
     /// A run whose intents are served by the real application loop, on the fake desktop.
@@ -441,20 +491,25 @@ mod tests {
             displays: fakes::displays(),
             fake: true,
             stop: StopSwitch::default(),
+            answer: AnswerBox::default(),
             conversation: Conversation::default(),
         };
         // Before the run exists: this must not reach it.
         kite.stop.stop();
+        kite.answer.say(Answer::Yes(Instant::now()));
         ui.dispatch(UiMsg::CancelCountdown);
         let run = kite.begin(None);
         thread::spawn(move || kite.serve(intents));
         let input = FakeInputInjector::default();
+        let stop = FakeStopMonitor::default();
         let mut platform = fakes::platform();
         platform.input = Box::new(input.clone());
+        platform.stop = Box::new(stop.clone());
         Rig {
             ui,
             run,
             input,
+            stop,
             platform,
             memory,
             _app: app,
@@ -462,10 +517,10 @@ mod tests {
     }
 
     impl Rig {
-        /// Click `id` in Drive, then return how many inputs were injected.
-        fn click(self, id: &str) -> usize {
+        /// Click `target` in Drive, then return how many inputs were injected.
+        fn click_target(self, target: Target) -> usize {
             let click = AgentAction::Click {
-                target: Target::AxId(id.into()),
+                target,
                 button: Default::default(),
                 count: 1,
             };
@@ -486,6 +541,10 @@ mod tests {
             assert!(self.ui.read(|ui| !ui.hud.running && !ui.capturing));
             self.input.0.borrow().len()
         }
+
+        fn click(self, id: &str) -> usize {
+            self.click_target(Target::AxId(id.into()))
+        }
     }
 
     fn status(ui: &OverlayController) -> String {
@@ -496,7 +555,7 @@ mod tests {
     fn a_countdown_nobody_cancels_runs_the_action() {
         let rig = rig();
         let ui = rig.ui.clone();
-        assert_eq!(rig.click(DELETE), 1);
+        assert_eq!(rig.click_target(blank()), 1);
         assert_eq!(status(&ui), "clicked");
     }
 
@@ -505,6 +564,7 @@ mod tests {
         for msg in [UiMsg::CancelCountdown, UiMsg::Stop, UiMsg::Escape] {
             let rig = rig();
             let ui = rig.ui.clone();
+            let stop = rig.stop.clone();
             let user = thread::spawn({
                 let ui = ui.clone();
                 move || {
@@ -512,12 +572,11 @@ mod tests {
                         sleep(Duration::from_millis(5));
                     }
                     ui.dispatch(msg);
-                    Instant::now()
                 }
             });
-            assert_eq!(rig.click(DELETE), 0);
-            let pressed = user.join().unwrap();
-            assert!(pressed.elapsed() < Duration::from_secs(1));
+            assert_eq!(rig.click_target(blank()), 0);
+            user.join().unwrap();
+            assert!(stop.0.borrow().ignored < 5, "it waited on");
             assert_eq!(status(&ui), "Stopped by you");
         }
     }
@@ -536,6 +595,9 @@ mod tests {
         }
         fn window(&mut self, query: WindowQuery) -> OsResult<Option<WindowIdentity>> {
             self.screen.window(query)
+        }
+        fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> OsResult<bool> {
+            self.screen.covered(window, at)
         }
         fn capture(&mut self, display: &DisplayRect) -> OsResult<Frame> {
             if self.ui.read(|ui| ui.hud.countdown.is_some()) {
@@ -563,8 +625,91 @@ mod tests {
             since: None,
         });
         let ui = rig.ui.clone();
-        assert_eq!(rig.click(DELETE), 0);
+        assert_eq!(rig.click_target(blank()), 0);
         assert_eq!(status(&ui), "Stopped by you");
+    }
+
+    #[test]
+    fn approving_after_the_first_moment_runs_the_action() {
+        let rig = rig();
+        let ui = rig.ui.clone();
+        let answer = rig.run.answer.clone();
+        let user = thread::spawn({
+            let ui = ui.clone();
+            move || {
+                while ui.read(|ui| ui.hud.countdown.is_none()) {
+                    sleep(Duration::from_millis(5));
+                }
+                // Too early: the gate must ignore this yes and wait for a later one.
+                answer.say(Answer::Yes(Instant::now()));
+                sleep(TOO_SOON + Duration::from_millis(50));
+                ui.dispatch(UiMsg::AllowAction);
+            }
+        });
+        assert_eq!(rig.click(DELETE), 1);
+        user.join().unwrap();
+        assert_eq!(status(&ui), "clicked");
+    }
+
+    #[test]
+    fn denying_or_stopping_an_approval_prompt_injects_nothing() {
+        for msg in [UiMsg::DenyAction, UiMsg::Stop, UiMsg::Escape] {
+            let rig = rig();
+            let ui = rig.ui.clone();
+            let is_deny = msg == UiMsg::DenyAction;
+            let user = thread::spawn({
+                let ui = ui.clone();
+                move || {
+                    while ui.read(|ui| ui.hud.countdown.is_none()) {
+                        sleep(Duration::from_millis(5));
+                    }
+                    ui.dispatch(msg);
+                }
+            });
+            assert_eq!(rig.click(DELETE), 0);
+            user.join().unwrap();
+            if is_deny {
+                assert!(
+                    ui.read(|ui| ui
+                        .hud
+                        .log
+                        .iter()
+                        .any(|e| e.text.contains("did not say yes"))),
+                    "expected denial in log"
+                );
+            } else {
+                assert_eq!(status(&ui), "Stopped by you");
+            }
+        }
+    }
+
+    #[test]
+    fn a_yes_without_a_run_does_not_approve_the_next_one() {
+        let rig = rig();
+        assert_eq!(rig.run.answer.take(), None);
+        // Even a stale yes placed on this run's box before ApprovalAsked is cleared.
+        rig.run.answer.say(Answer::Yes(Instant::now() + TOO_SOON));
+        let ui = rig.ui.clone();
+        let user = thread::spawn({
+            let ui = ui.clone();
+            move || {
+                while ui.read(|ui| ui.hud.countdown.is_none()) {
+                    sleep(Duration::from_millis(5));
+                }
+                sleep(Duration::from_millis(50));
+                ui.dispatch(UiMsg::DenyAction);
+            }
+        });
+        assert_eq!(rig.click(DELETE), 0);
+        user.join().unwrap();
+        assert!(
+            ui.read(|ui| ui
+                .hud
+                .log
+                .iter()
+                .any(|e| e.text.contains("did not say yes"))),
+            "expected denial in log"
+        );
     }
 
     #[test]
@@ -599,6 +744,9 @@ mod tests {
         }
         fn window(&mut self, _: WindowQuery) -> OsResult<Option<WindowIdentity>> {
             Ok(Some(fakes::window()))
+        }
+        fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> OsResult<bool> {
+            Ok(false)
         }
         fn capture(&mut self, _: &DisplayRect) -> OsResult<Frame> {
             assert!(self.0.read(|ui| ui.capturing));

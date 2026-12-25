@@ -139,11 +139,10 @@ pub(crate) struct Flags {
 
 impl Flags {
     pub(crate) fn of(ui: &UiState) -> Self {
-        let deciding = ui.hud.countdown.as_ref().is_some_and(|c| !c.approved);
         Self {
             click_through: ui.click_through_for(),
             settings_open: ui.settings_open,
-            keys_released: (ui.hud.running && !deciding) || ui.hud.form == HudForm::Orb,
+            keys_released: ui.hud.running || ui.hud.form == HudForm::Orb,
             position: ui.settings.position,
         }
     }
@@ -507,17 +506,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_go_to_the_agents_app_except_while_the_user_decides() {
+    fn keys_go_to_the_agents_app_throughout_a_run() {
         let mut ui = UiState::new(SettingsDraft::new(&BrainConfig::default()));
         assert!(!Flags::of(&ui).keys_released);
         ui.apply_run_event(&RunEvent::Thinking);
         assert!(Flags::of(&ui).keys_released);
         ui.apply_run_event(&RunEvent::CountdownStarted {
             secs: 5,
-            reason: "Click".into(),
+            reason: "Unknown".into(),
+            input_stops: false,
         });
-        assert!(!Flags::of(&ui).keys_released);
-        ui.update(UiMsg::RunNow);
         assert!(Flags::of(&ui).keys_released);
+        ui.apply_run_event(&RunEvent::ApprovalAsked {
+            secs: 60,
+            reason: "Delete".into(),
+        });
+        assert!(Flags::of(&ui).keys_released);
+        assert_eq!(ui.end_run(), None);
+        assert!(!Flags::of(&ui).keys_released);
     }
 }

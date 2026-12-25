@@ -41,6 +41,8 @@ pub trait ScreenCapture {
     fn displays(&mut self) -> Result<Vec<DisplayRect>>;
     fn capture(&mut self, display: &DisplayRect) -> Result<Frame>;
     fn window(&mut self, query: WindowQuery) -> Result<Option<WindowIdentity>>;
+    /// Whether another window is on top of this one at a point, as far as can be told.
+    fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<bool>;
 }
 
 /// An approved accessibility write.
@@ -54,6 +56,10 @@ pub trait Accessibility {
     /// Walk one window's tree. Implementations must bound the walk, never read a
     /// password field's text, and keep ids stable for the same element.
     fn snapshot(&mut self, window: &WindowIdentity) -> Result<AxTree>;
+    /// Ask the app itself what is on top at a point of its window: that element, then
+    /// each one around it up to the window. Ids are those of the latest snapshot where it
+    /// has them. Reads nothing [`Self::snapshot`] would not.
+    fn hit(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<AxTree>;
     fn perform(&mut self, permit: Permit<AxOp>, process: ProcessRef) -> Result<()>;
     /// The process currently holding `pid`, if any.
     fn process(&mut self, pid: u32) -> Option<ProcessRef>;
@@ -115,6 +121,18 @@ pub trait StopMonitor {
     fn armed(&self) -> Vec<StopChannel>;
     /// The channel that fired. Latched: once stopped, always stopped.
     fn poll(&mut self) -> Option<StopChannel>;
+    /// Whether anything the user presses or moves stops the run right now.
+    fn any_input_stops(&self) -> bool {
+        false
+    }
+    /// The user has a question to answer, so using the mouse and keyboard is no takeover
+    /// until [`Self::end_question`]. Everything else still stops.
+    fn begin_question(&mut self) {}
+    /// The question is over. True once any input stops the run again: the hand that answered
+    /// may still be on the mouse, so this is asked until it is.
+    fn end_question(&mut self) -> bool {
+        true
+    }
 }
 
 pub trait SttProvider {

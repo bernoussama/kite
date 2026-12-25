@@ -2,7 +2,7 @@
 
 use super::{atspi, wayland};
 use crate::tool;
-use kite_core::coords::{DisplayRect, GlobalRect};
+use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
 use kite_core::os::{PlatformError, Result, ScreenCapture, WindowQuery};
 use kite_core::screen_graph::{Frame, WindowIdentity};
 use serde::Deserialize;
@@ -60,6 +60,48 @@ struct Client {
     hidden: bool,
     #[serde(rename = "focusHistoryID")]
     focus_order: i64,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    workspace: Workspace,
+}
+
+/// Hyprland numbers special workspaces, which open on top of the others, below zero.
+#[derive(Clone, Copy, Default, Deserialize)]
+struct Workspace {
+    id: i64,
+}
+
+/// Which workspaces a monitor shows.
+#[derive(Deserialize)]
+struct Showing {
+    #[serde(rename = "activeWorkspace", default)]
+    active: Workspace,
+    #[serde(rename = "specialWorkspace", default)]
+    special: Workspace,
+}
+
+/// Whether a window other than `window` could be above it at a point. Of two floating
+/// windows Hyprland does not say which is on top, so then the answer is yes.
+fn covers(window: &WindowIdentity, clients: &[Client], monitors: &[Showing], at: GlobalPt) -> bool {
+    let shown = |c: &Client| {
+        let id = c.workspace.id;
+        c.pinned
+            || monitors
+                .iter()
+                .any(|m| id == m.active.id || (id != 0 && id == m.special.id))
+    };
+    let special = |c: &Client| c.workspace.id < 0;
+    let ours = clients.iter().find(|c| c.address == window.address);
+    let in_special = ours.is_some_and(special);
+    clients
+        .iter()
+        .filter(|c| c.mapped && !c.hidden && c.address != window.address && shown(c))
+        .filter(|c| c.floating || special(c))
+        .filter(|c| c.pinned || special(c) || !in_special)
+        .any(|c| GlobalRect::new(c.at[0], c.at[1], c.size[0], c.size[1]).contains(at))
 }
 
 impl Client {
@@ -167,6 +209,19 @@ impl ScreenCapture for WaylandCapture {
             WindowQuery::Of(process) => w.process == process,
         }))
     }
+
+    fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<bool> {
+        if !self.hyprctl {
+            return Err(PlatformError::Unavailable("not a Hyprland session".into()));
+        }
+        let clients: Vec<Client> = hyprctl("clients")?;
+        Ok(covers(
+            window,
+            &clients,
+            &hyprctl::<Vec<Showing>>("monitors")?,
+            at,
+        ))
+    }
 }
 
 /// Binary PPM as `grim` writes it: `P6 <width> <height> 255`, then RGB.
@@ -210,6 +265,39 @@ mod tests {
                 ("DP-2", GlobalRect::new(-1440.0, -600.0, 1440.0, 2560.0)),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_window_that_is_shown_above_covers_another() {
+        let client = |address: &str, workspace: i64, more: &str| {
+            format!(
+                r#"{{"address":"{address}","pid":1,"at":[100,100],"size":[200,200],"title":"",
+                "class":"","mapped":true,"hidden":false,"focusHistoryID":1,
+                "workspace":{{"id":{workspace}}}{more}}}"#
+            )
+        };
+        let monitors = br#"[{"activeWorkspace":{"id":1},"specialWorkspace":{"id":-99}},
+          {"activeWorkspace":{"id":2},"specialWorkspace":{"id":0}}]"#;
+        let monitors: Vec<Showing> = parse("monitors", monitors).unwrap();
+        let covered = |ours: i64, other: String, x: f64| {
+            let json = format!("[{},{other}]", client("0x1", ours, ""));
+            let clients: Vec<Client> = parse("clients", json.as_bytes()).unwrap();
+            let window = WindowIdentity {
+                process: atspi::process(std::process::id()).unwrap(),
+                address: "0x1".into(),
+                title: String::new(),
+                class: String::new(),
+                bounds: GlobalRect::new(0.0, 0.0, 900.0, 900.0),
+            };
+            covers(&window, &clients, &monitors, GlobalPt { x, y: 150.0 })
+        };
+        let floating = r#","floating":true"#;
+        assert!(covered(1, client("0x2", 1, floating), 150.0));
+        assert!(covered(1, client("0x2", -99, ""), 150.0));
+        assert!(!covered(1, client("0x2", 1, floating), 350.0));
+        assert!(!covered(1, client("0x2", 1, ""), 150.0));
+        assert!(!covered(1, client("0x2", 7, floating), 150.0));
+        assert!(!covered(-99, client("0x2", 1, floating), 150.0));
     }
 
     #[test]
