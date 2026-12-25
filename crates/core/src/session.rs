@@ -186,6 +186,7 @@ impl Session {
         } else {
             landing::resolve(
                 action,
+                self.gate.mode(),
                 seen,
                 now,
                 |at| {

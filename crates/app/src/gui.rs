@@ -613,7 +613,7 @@ mod tests {
             let click = AgentAction::Click {
                 target,
                 button: Default::default(),
-                count: 1,
+                count: kite_core::action::ClickCount::ONE,
             };
             let done = AgentAction::Done {
                 summary: "clicked".into(),

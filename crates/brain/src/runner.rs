@@ -294,6 +294,7 @@ impl AgentRunner {
             let composed =
                 compositor::compose(seen.frame(), &req.strokes, self.config.image_max_width)?;
             let request = TurnRequest {
+                mode: req.mode,
                 system: system.clone(),
                 history: history.clone(),
                 ax_summary: summarize_ax(&seen),
@@ -324,6 +325,11 @@ impl AgentRunner {
                             .get_or_insert_with(|| started.elapsed().as_millis() as u64);
                         on_event(RunEvent::ActionPlanned(action.clone()));
                         actions.push(action);
+                    }
+                    Err(ProviderError::ProtocolRaw { message, raw }) => {
+                        trace.raw_reply(&message, &raw);
+                        on_event(RunEvent::Error(message.clone()));
+                        feedback.push(format!("Malformed model output: {message}"));
                     }
                     Err(err) => {
                         on_event(RunEvent::Error(err.to_string()));
@@ -614,16 +620,19 @@ fn base_instructions(mode: RunMode) -> String {
             "Mode: Guide. You may ONLY emit guide_draw actions with overlay commands (highlight, arrow, label, callout, clear). Never emit clicks, typing, scrolling, or accessibility writes; they are refused."
         }
         RunMode::Background => {
-            "Mode: Background. You may ONLY emit ax_invoke and ax_set_value on the bound app's accessibility nodes, plus wait and done. Never emit pointer or keyboard input."
+            "Mode: Background. You may ONLY emit click (left single-click on ax_id) and ax_set_value on the bound app's accessibility nodes, plus wait and done. Never emit coordinate clicks, dragging, scrolling, or keyboard input."
         }
         RunMode::Drive => {
             "Mode: Drive. Pointer, keyboard and accessibility actions are allowed. What posts, sends, deletes or pays waits for the user to say yes. What cannot be told apart from that, such as a bare point on an unnamed control, waits out a 5 second countdown, so name the target by its ax_id."
         }
     };
+    let names = kite_core::action::action_names(mode).join(", ");
+    let units = kite_core::action::action_units_note();
     format!(
         "You are Kite, a desktop voice, text and ink agent.\n{mode_rule}\n\
          Reply only by calling the emit_actions tool with a JSON object {{\"actions\":[...]}}.\n\
-         Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done.\n\
+         Action types: {names}.\n\
+         {units}\n\
          Targets are {{\"ax_id\":\"a12\"}} from the accessibility summary, or {{\"norm\":{{\"x\":0.0,\"y\":0.0}}}} (0..1 on the captured display), or global coordinates.\n\
          Prefer accessibility targets over coordinates.\n\
          Batches run in order, so send every step you are sure of together. A fresh observation follows each batch.\n\
@@ -644,12 +653,6 @@ fn describe_target(target: &Target) -> String {
 
 fn describe_goal_action(action: &AgentAction) -> String {
     match action {
-        AgentAction::AxInvoke { id, action } => {
-            format!(
-                "ax_invoke({id}, {})",
-                action.as_deref().unwrap_or("default")
-            )
-        }
         AgentAction::AxSetValue { id, value } => {
             format!("ax_set_value({id}, {} chars)", value.chars().count())
         }
@@ -657,17 +660,26 @@ fn describe_goal_action(action: &AgentAction) -> String {
             target,
             button,
             count,
-        } => format!("click({}, {button:?} x{count})", describe_target(target)),
+        } => format!(
+            "click({}, {button:?} x{})",
+            describe_target(target),
+            count.get()
+        ),
         AgentAction::Drag { from, to } => {
             format!("drag({} -> {})", describe_target(from), describe_target(to))
         }
         AgentAction::Scroll { target, dx, dy } => {
-            format!("scroll({}, {dx},{dy})", describe_target(target))
+            format!(
+                "scroll({}, {},{})",
+                describe_target(target),
+                dx.get(),
+                dy.get()
+            )
         }
         AgentAction::TypeText { text } => format!("type_text({} chars)", text.chars().count()),
         AgentAction::KeyChord { mods, key } => format!("key_chord({mods:?} + {key})"),
         AgentAction::GuideDraw { commands } => format!("guide_draw({} commands)", commands.len()),
-        AgentAction::Wait { ms } => format!("wait({ms}ms)"),
+        AgentAction::Wait { ms } => format!("wait({}ms)", ms.get()),
         AgentAction::Done { summary } => {
             let short: String = summary.chars().take(80).collect();
             format!("done({short:?})")
@@ -737,6 +749,11 @@ pub fn summarize_ax(seen: &ScreenSnapshot) -> String {
                 " bounds=({:.0},{:.0},{:.0},{:.0})",
                 b.x, b.y, b.w, b.h
             ));
+            if b.intersect(seen.display.rect).is_none() {
+                out.push_str(" offscreen");
+            } else if !seen.display.rect.contains(b.center()) {
+                out.push_str(" partially_offscreen");
+            }
         }
         if !node.actions.is_empty() {
             out.push_str(&format!(" actions={:?}", node.actions));

@@ -7,7 +7,7 @@ use crate::config::{CliTool, ProviderConfig, Thinking};
 pub use crate::protocol::TOOL_NAME;
 use crate::protocol::{self, AnthropicSseParser, OpenAiSseParser, ProtocolEvent};
 use base64::Engine;
-use kite_core::action::AgentAction;
+use kite_core::action::{AgentAction, RunMode};
 use kite_core::screen_graph::PixelRect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +51,7 @@ impl HistoryTurn {
 /// Everything a provider needs for one model turn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnRequest {
+    pub mode: RunMode,
     pub system: String,
     pub history: Vec<HistoryTurn>,
     pub ax_summary: String,
@@ -76,6 +77,8 @@ pub enum ProviderError {
     MissingKey(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("provider protocol error: {message}")]
+    ProtocolRaw { message: String, raw: String },
     #[error("provider CLI error: {0}")]
     Cli(String),
 }
@@ -216,7 +219,11 @@ fn events_into_results(events: Vec<ProtocolEvent>) -> Vec<ActionResult> {
         .into_iter()
         .map(|event| match event {
             ProtocolEvent::Action(action) => Ok(action),
-            ProtocolEvent::Error(message) => Err(ProviderError::Protocol(message)),
+            ProtocolEvent::Error {
+                message,
+                raw: Some(raw),
+            } => Err(ProviderError::ProtocolRaw { message, raw }),
+            ProtocolEvent::Error { message, raw: None } => Err(ProviderError::Protocol(message)),
         })
         .collect()
 }
@@ -349,7 +356,13 @@ impl<P: StreamParser> SseStreamIter<P> {
         for event in events {
             self.pending.push_back(match event {
                 ProtocolEvent::Action(action) => Ok(action),
-                ProtocolEvent::Error(message) => Err(ProviderError::Protocol(message)),
+                ProtocolEvent::Error {
+                    message,
+                    raw: Some(raw),
+                } => Err(ProviderError::ProtocolRaw { message, raw }),
+                ProtocolEvent::Error { message, raw: None } => {
+                    Err(ProviderError::Protocol(message))
+                }
             });
         }
     }
@@ -437,7 +450,7 @@ impl OpenAiCompatProvider {
             "model": self.model,
             "stream": true,
             "messages": openai_messages(request),
-            "tools": [protocol::openai_tool()],
+            "tools": [protocol::openai_tool_for(request.mode)],
         });
         if let Some(level) = request.thinking {
             body["reasoning_effort"] = level.name().into();
@@ -534,7 +547,7 @@ impl AnthropicProvider {
             "stream": true,
             "system": request.system,
             "messages": anthropic_messages(request),
-            "tools": [protocol::anthropic_tool()],
+            "tools": [protocol::anthropic_tool_for(request.mode)],
         });
         if let Some(level) = request.thinking {
             body["thinking"] = json!({"type": "adaptive"});
@@ -640,13 +653,15 @@ impl CliProvider {
         }
         prompt.push('\n');
         prompt.push_str(&observation_text(request));
-        prompt.push_str(
-            "\nRespond with ONLY one JSON object of the form {\"actions\":[...]} matching the emit_actions schema. \
-             Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done. \
-             Reply with done, alone, once the observation shows that the request is fulfilled. No prose, no markdown fences.\n",
-        );
+        let names = kite_core::action::action_names(request.mode).join(", ");
+        let units = kite_core::action::action_units_note();
+        prompt.push_str(&format!(
+            "\nRespond with ONLY one JSON object of the form {{\"actions\":[...]}} matching the emit_actions schema. \
+             Valid action types are {names}. {units} \
+             Reply with done, alone, once the observation shows that the request is fulfilled. No prose, no markdown fences.\n"
+        ));
         prompt.push_str("Action schema:\n");
-        prompt.push_str(&protocol::actions_schema().to_string());
+        prompt.push_str(&protocol::actions_schema_for(request.mode).to_string());
         prompt.push('\n');
         prompt
     }
@@ -1016,6 +1031,7 @@ mod tests {
 
     fn request() -> TurnRequest {
         TurnRequest {
+            mode: RunMode::Drive,
             system: "You are Kite.".into(),
             history: vec![HistoryTurn::user("click save")],
             ax_summary: "window \"Settings\"".into(),
@@ -1124,7 +1140,9 @@ mod tests {
 
     #[test]
     fn fake_provider_records_requests_and_runs_hook() {
-        let fake = ScriptedFakeProvider::new(vec![vec![AgentAction::Wait { ms: 1 }]]);
+        let fake = ScriptedFakeProvider::new(vec![vec![AgentAction::Wait {
+            ms: kite_core::action::WaitMs::new(1).unwrap(),
+        }]]);
         let seen = Rc::new(RefCell::new(0usize));
         let seen_clone = seen.clone();
         fake.set_hook(move |_index, req| {
@@ -1172,6 +1190,12 @@ mod tests {
         let message: Value = serde_json::from_str(&input).unwrap();
         let content = message["message"]["content"].as_array().unwrap();
         assert_eq!(content.iter().filter(|c| c["type"] == "image").count(), 2);
+        let prompt_text = content[0]["text"].as_str().unwrap();
+        assert!(!prompt_text.contains("ax_invoke"), "{prompt_text}");
+        assert!(prompt_text.contains("wheel notches"), "{prompt_text}");
+        for name in kite_core::action::action_names(RunMode::Drive) {
+            assert!(prompt_text.contains(&name), "missing {name}");
+        }
 
         let (args, _, pictures) = started(CliTool::Codex);
         assert!(args.contains("--ignore-user-config --sandbox read-only --disable shell_tool"));

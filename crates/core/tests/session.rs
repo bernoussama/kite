@@ -1,6 +1,6 @@
 //! End to end over the fake seams: observe, gate, dispatch.
 
-use kite_core::action::{AgentAction, MouseButton, Target};
+use kite_core::action::{AgentAction, ClickCount, MouseButton, Target};
 use kite_core::coords::{DisplayRect, GlobalPt};
 use kite_core::fakes::*;
 use kite_core::os::{AxOp, InputOp, Result, ScreenCapture, StopChannel, WindowQuery};
@@ -40,7 +40,7 @@ fn click(id: &str) -> AgentAction {
     AgentAction::Click {
         target: Target::AxId(id.into()),
         button: MouseButton::Left,
-        count: 1,
+        count: ClickCount::ONE,
     }
 }
 
@@ -112,7 +112,15 @@ fn background_writes_through_accessibility_without_touching_input() {
         [AxOp::SetValue { .. }]
     ));
 
-    let refused = rig.session.step(&click(SAVE), &after).unwrap();
+    let pointer_click = AgentAction::Click {
+        target: Target::Global(GlobalPt {
+            x: 2140.0,
+            y: 116.0,
+        }),
+        button: MouseButton::Left,
+        count: ClickCount::ONE,
+    };
+    let refused = rig.session.step(&pointer_click, &after).unwrap();
     assert!(matches!(refused, Outcome::Refused(Refusal::Mode(_))));
     assert!(rig.input.0.borrow().is_empty());
 }
@@ -122,13 +130,7 @@ fn dry_run_has_no_side_effects_and_never_exposes_the_password() {
     let mut rig = rig(SafetyGate::dry_run());
     let seen = rig.session.observe().unwrap();
     assert!(!format!("{seen:?}").contains(FAKE_SECRET));
-    for action in [
-        click(SAVE),
-        AgentAction::AxInvoke {
-            id: SAVE.into(),
-            action: None,
-        },
-    ] {
+    for action in [click(SAVE), click(SAVE)] {
         assert!(matches!(
             rig.session.step(&action, &seen).unwrap(),
             Outcome::Planned(_)
@@ -264,4 +266,20 @@ fn allowing_after_focus_follows_mouse_restores_the_target_window_and_never_hits_
     });
     assert_eq!(outcome, Outcome::Refused(Refusal::Stale(Stale::Window)));
     assert!(gone.input.0.borrow().is_empty());
+}
+
+#[test]
+fn background_click_invokes_accessibility_without_input_or_hit_test() {
+    let mut rig = rig(SafetyGate::background(APP));
+    let seen = rig.session.observe().unwrap();
+    // Even if hit testing would fail (covered window), Background Click uses AxId directly.
+    assert_eq!(
+        rig.session.step(&click(SAVE), &seen).unwrap(),
+        Outcome::Executed
+    );
+    assert!(rig.input.0.borrow().is_empty());
+    assert!(matches!(
+        rig.ax.0.borrow().performed.as_slice(),
+        [AxOp::Invoke { id, .. }] if id == SAVE
+    ));
 }

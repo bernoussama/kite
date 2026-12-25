@@ -1,12 +1,16 @@
 //! Desktop coordinates. Global space is signed: a monitor placed left of or above
 //! the primary one has a negative origin.
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// A point in global logical pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GlobalPt {
+    /// Horizontal position in global logical pixels.
     pub x: f64,
+    /// Vertical position in global logical pixels.
     pub y: f64,
 }
 
@@ -37,6 +41,15 @@ impl GlobalRect {
 
     pub fn area(&self) -> f64 {
         self.w * self.h
+    }
+
+    /// Positive-area intersection of two rectangles, or `None` if they do not overlap.
+    pub fn intersect(&self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        (x1 > x0 && y1 > y0).then_some(Self::new(x0, y0, x1 - x0, y1 - y0))
     }
 }
 
@@ -99,6 +112,39 @@ impl TryFrom<RawPt> for NormPt {
 impl From<NormPt> for RawPt {
     fn from(p: NormPt) -> Self {
         Self { x: p.x, y: p.y }
+    }
+}
+
+impl JsonSchema for NormPt {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("NormPt")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "object",
+            "description": "Normalised point on the captured display; both axes are within 0.0..=1.0.",
+            "properties": {
+                "x": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "Horizontal fraction across the captured display (0.0 left, 1.0 right)."
+                },
+                "y": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "Vertical fraction down the captured display (0.0 top, 1.0 bottom)."
+                }
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        })
     }
 }
 

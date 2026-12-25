@@ -135,7 +135,7 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     let click = |target| AgentAction::Click {
         target,
         button: MouseButton::Left,
-        count: 1,
+        count: kite_core::action::ClickCount::ONE,
     };
     let on = |snap: &ScreenSnapshot, name: &str| Target::AxId(id(snap, name).unwrap());
     assert_eq!(act(&mut drive, |s| click(on(s, "Save"))), Outcome::Executed);
@@ -193,8 +193,8 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     logged(&format!("release {tx:.0} {ty:.0}"));
     let scroll = |_: &ScreenSnapshot| AgentAction::Scroll {
         target: at(dx, dy),
-        dx: 0,
-        dy: 2,
+        dx: kite_core::action::ScrollNotches::ZERO,
+        dy: kite_core::action::ScrollNotches::new(2).unwrap(),
     };
     assert_eq!(act(&mut drive, scroll), Outcome::Executed);
     eventually("a downward scroll", || {
@@ -251,10 +251,7 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     logged("email set quietly");
     let clicks = || events().lines().filter(|l| *l == "clicked Save").count();
     assert_eq!(clicks(), 1);
-    let invoke = |s: &ScreenSnapshot| AgentAction::AxInvoke {
-        id: id(s, "Save").unwrap(),
-        action: None,
-    };
+    let invoke = |s: &ScreenSnapshot| click(on(s, "Save"));
     assert_eq!(act(&mut background, invoke), Outcome::Executed);
     eventually("the invoked button", || (clicks() == 2).then_some(()));
     assert!(!events().contains("clicked Delete"));
