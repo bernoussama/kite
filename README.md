@@ -45,6 +45,7 @@ the setting when they start.
 | `Super+Alt+A` | Open or fold Kite (then click the text field to type) |
 | `Super+Alt+P` | Pen on or off |
 | `Super+Alt+V` | Speak while held; runs when you let go |
+| `Super+Alt+Y` | Allow a prompted action (bound only while asking) |
 | `Super+Alt+Escape` | Stop |
 
 They need a compositor with `xx_hotkey_manager_v1`, such as Hyprland 0.57. Elsewhere Kite says so and

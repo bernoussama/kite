@@ -43,6 +43,12 @@ pub trait ScreenCapture {
     fn window(&mut self, query: WindowQuery) -> Result<Option<WindowIdentity>>;
     /// Whether another window is on top of this one at a point, as far as can be told.
     fn covered(&mut self, window: &WindowIdentity, at: GlobalPt) -> Result<bool>;
+    /// Put keyboard focus back on `window` if it is still shown on screen and unobstructed,
+    /// so moving the mouse to answer a question does not cancel an approved action under
+    /// focus-follows-mouse. Never switches workspaces or raises over another window.
+    fn focus(&mut self, _window: &WindowIdentity) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// An approved accessibility write.

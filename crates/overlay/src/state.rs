@@ -161,6 +161,8 @@ pub struct UiState {
     /// Global keys that stop the agent right now, the easiest last. The countdown names one,
     /// so a key that does not work must not be in here.
     pub stop_keys: Vec<String>,
+    /// Global key bound to allow a risky action while a question is open.
+    pub allow_key: Option<String>,
     countdowns: u64,
     replies: u64,
 }
@@ -270,6 +272,7 @@ impl UiState {
             models: BTreeMap::new(),
             capturing: false,
             stop_keys: Vec::new(),
+            allow_key: None,
             countdowns: 0,
             replies: 0,
         }
