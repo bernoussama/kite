@@ -177,3 +177,40 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: The owner works with Kite folded and saw only their own transcription.
 - **Cost**: An answer covers part of the app for 8 seconds plus a second per 15 characters. Clicks pass through its text, except in an answer long enough to scroll.
 - **Rejected alternatives**: Desktop notifications, which would end up in the pictures sent to the model; opening the bar for each answer.
+
+### 2026-12-25: Resolve targets before acting; judge risk as harmless, unknown or risky
+
+- **Choice**: Every acting step resolves its landing first through one shared `Landing` value (`landing::point` over a settled AT-SPI hit test) used by the gate, history and trace. `Risk` is `Harmless` (runs), `Unknown` (5s Cancel-only countdown) or `Risky` (explicit Allow / Don't run, 60s timeout, silence is no, answers within 1s ignored). Any dialog button that is not a back-out label is `Risky`. When a covering element is not `Risky`, an aimed element behind it becomes `Landing::Unknown` rather than harmless. `Permit<T>` remains sealed behind `Cleared`.
+- **Why**: Checking only keywords on the model's target missed what actually sits under the pointer, and a two-way safe/unsafe bit forced every uncertain target into either auto-run or the destructive flow. A countdown without a "Run Now" lets the user abort an unknown action without pretending it was approved; requiring a deliberate yes for risky actions (and rejecting too-soon answers meant for the previous screen) closes accidental clicks.
+- **Rejected alternatives**: A binary destructive flag; clearing an occluded target as harmless; letting the HUD approve or shorten a countdown (removed); treating unknown targets as risky, which would train the user to click Allow on every uncertain click.
+
+### 2026-12-25: AT-SPI hit testing settles on two agreeing answers
+
+- **Choice**: Add `hit()` using `GetAccessibleAtPoint` and discard the first answer until two consecutive answers agree (bounded to 6 tries); read action names with `GetName(i)`; pass through `VISIBLE` non-`SHOWING` zero-area containers while preserving dialog/alert/chooser roles and never documents. On non-Hyprland wlroots sessions `covered()` returns `Unavailable`, so covering checks degrade to `Unknown`.
+- **Why**: Chromium answers hit tests from the last painted frame and only then updates, so trusting one reply can name the wrong control. Zero-area containers with no `SHOWING` state are common in dialog stacks, but documents bypassing the walk would hide the whole page. A missing covering check must fail to `Unknown`, not `Harmless`.
+- **Rejected alternatives**: Taking the first hit-test answer; calling `GetActions` for names; dropping all zero-area nodes.
+
+### 2026-12-25: Relax physical takeover only during an open risky question
+
+- **Choice**: During `Ask::Yes`, `begin_question`/`end_question` suspend single-input physical takeover (double-Escape and the stop file stay live, and `SYN_DROPPED` during pointer movement does not cancel the question); the hook re-arms before the final re-check and fresh observation, refusing `Stale(Stale::Landing)` if the landing changed. `Guarded` forwards the hooks so the overlay switch still sees Stop/Cancel. The keyboard remains released throughout a run, and the per-run `AnswerBox` is created in `Kite::begin` and cleared on `ApprovalAsked`.
+- **Why**: A user reaching for the Allow button with the mouse would otherwise trip Drive's "any input stops" rule and cancel the very question they are answering, while leaving takeover off after the answer would defeat the stop guarantee. A stale landing must be refused because the screen may have changed while the question was open.
+- **Rejected alternatives**: Disabling input takeover for the whole run; keeping physical input stopping during questions; trusting the pre-question landing.
+
+### 2026-12-25: Typing and plain keys need a known field or terminal
+
+- **Choice**: Typing or pressing a plain/Shift-only character key outside a known `Field` or recognized terminal class is at least `Unknown` (5s Cancel-only countdown), because single-key shortcuts can delete, archive, or trigger actions without a focused text field. Navigation keys, F1–F24 and other Ctrl/Alt chords stay `Harmless`, while `destructive_chord` still makes `Ctrl+Enter`, `Ctrl+W`, `Ctrl+Q`, `Alt+F4`, modified `Backspace`, and `Delete` (with or without modifiers) `Risky`. Enter/newline in sending fields (`message`, `chat`, `compose`, `mail`, `dm`, `say`, `whisper`, `caption`, `feedback`, `review`, plus phrases like `write email` or `reply to`) is `Risky`; search fields stay `Harmless` and generic fields `Unknown`. `ax_set_value` is `Unknown` on `Unknown` or non-field controls except `slider`/`spin button`. The dialog label rule applies to links and plain boxes as well as buttons, while dialog choices (check/radio, tabs, combo boxes, sliders, list/tree items, table cells and headers, menu choices) stay `Harmless`; risky-word checks now also cover long links/menu items, `clear` except input-ish targets, and 74 words + 15 phrases.
+- **Why**: A plain character key can trigger a destructive shortcut when focus is on a link or unknown control; a message box can send on Enter; and dialog controls that only change local state should not demand an Allow. Long link/menu labels were wrongly exempt from keyword checks by the short-label rule.
+- **Known limit**: The word list is English-only (`"Supprimer"`, `"Envoyer"`, `"Publier"` remain `Harmless`); non-English labels still rely on target/landing checks and the countdown/approval flow.
+- **Rejected alternatives**: Treating all keys as harmless outside fields; treating every Enter in any field as risky; requiring Allow for every dialog checkbox.
+
+### 2026-12-25: Refocus under focus-follows-mouse with Hyprland Lua dispatch
+
+- **Choice**: After a risky `Yes`, `Session` calls `ScreenCapture::focus` for the window the question was shown over, after physical takeover re-arms and before re-observation/re-check. Hyprland tries `hl.dsp.focus({ window = "address:..." })` through `hyprctl dispatch` and falls back to classic `focuswindow`; it checks a hex address, process identity, bounds and active-workspace visibility, and skips refocus if a newer window overlaps the target (floating or tiled). `Workspace::id` uses `#[serde(default)]` because Hyprland 0.57.2 omits `"id"` on inactive `specialWorkspace`, affecting both `focus` and `covered`.
+- **Why**: Under focus-follows-mouse, moving the pointer to Allow can focus a sibling window; re-checking and typing into the wrong window would be dangerous. Refusing to raise over an overlapping newer window preserves the user's view and avoids stealing focus after the screen changed.
+- **Rejected alternatives**: Never refocusing (then the stale check fails or the action lands on another window); blindly raising the window; assuming `specialWorkspace.id` is always present.
+
+### 2026-12-25: A temporary Allow hotkey answers risky questions
+
+- **Choice**: Add `HotkeyConfig::allow` (default `Super+Alt+Y`), bound only while a risky `Ask::Yes` question is open and shown as `Allow (Super+Alt+Y)` via `UiState::allow_key`/`OverlayController::allow_key`. It obeys the same 1s `TOO_SOON` guard and ignores a late `HotkeyEvent::Bound` after the prompt closed; the HUD button remains the fallback.
+- **Why**: Lets keyboard users answer a risky question without moving the pointer, which under focus-follows-mouse can change focus; keeping it bound only during the prompt avoids an always-on approval key.
+- **Rejected alternatives**: Permanently binding the Allow chord; letting the hotkey bypass `TOO_SOON`; binding plain Enter as Allow.
