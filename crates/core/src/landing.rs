@@ -1,7 +1,7 @@
 //! What an action would really touch, worked out once, right before it runs. The gate, the
 //! history and the trace all use this one value.
 
-use crate::action::{AgentAction, Target};
+use crate::action::{AgentAction, RunMode, Target};
 use crate::coords::GlobalPt;
 use crate::safety::{locate, risky_word};
 use crate::screen_graph::{AxNode, AxTree, ScreenSnapshot};
@@ -314,6 +314,7 @@ fn settle(mut ask: impl FnMut() -> Landing, mut pause: impl FnMut() -> bool) -> 
 /// element for a key that presses it, and nothing for the rest.
 pub(crate) fn resolve(
     action: &AgentAction,
+    mode: RunMode,
     seen: &ScreenSnapshot,
     now: &ScreenSnapshot,
     mut hit: impl FnMut(GlobalPt) -> Result<AxTree, String>,
@@ -354,9 +355,13 @@ pub(crate) fn resolve(
         None => Landing::Unknown("no control has the keyboard".into()),
     };
     match action {
+        AgentAction::Click {
+            target: Target::AxId(id),
+            ..
+        } if mode == RunMode::Background => vec![element(&now.tree, id)],
         AgentAction::Click { target, .. } => vec![at(target)],
         AgentAction::Drag { from, to } => vec![at(from), at(to)],
-        AgentAction::AxInvoke { id, .. } | AgentAction::AxSetValue { id, .. } => {
+        AgentAction::AxSetValue { id, .. } => {
             vec![element(&now.tree, id)]
         }
         AgentAction::KeyChord { .. } | AgentAction::TypeText { .. } => vec![focused()],

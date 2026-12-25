@@ -3,7 +3,7 @@
 //! Backends only accept a [`Permit`], and only this module can create one. It takes a
 //! [`Risk`] to do so, and what is not harmless also takes the user's part in it.
 
-use crate::action::{AgentAction, Modifier, OverlayCmd, RunMode, Target};
+use crate::action::{AgentAction, ClickCount, Modifier, MouseButton, OverlayCmd, RunMode, Target};
 use crate::coords::{GlobalPt, norm_to_global};
 use crate::landing::{Kind, Landing, Spot};
 use crate::os::{AxOp, InputOp, StopChannel};
@@ -362,7 +362,7 @@ impl SafetyGate {
         let wrong_mode = || Refusal::Mode(self.mode());
         match action {
             AgentAction::Done { summary } => return Ok(Op::Done(summary.clone())),
-            AgentAction::Wait { ms } => return Ok(Op::Wait(Duration::from_millis(*ms))),
+            AgentAction::Wait { ms } => return Ok(Op::Wait(ms.as_duration())),
             AgentAction::GuideDraw { commands } => {
                 return match self.policy {
                     Policy::Guide | Policy::Drive => Ok(Op::Overlay(commands.clone())),
@@ -372,10 +372,15 @@ impl SafetyGate {
             _ => {}
         }
 
-        let ax = matches!(
+        let ax_click = matches!(
             action,
-            AgentAction::AxInvoke { .. } | AgentAction::AxSetValue { .. }
+            AgentAction::Click {
+                target: Target::AxId(_),
+                button: MouseButton::Left,
+                count,
+            } if *count == ClickCount::ONE
         );
+        let ax = matches!(action, AgentAction::AxSetValue { .. }) || ax_click;
         match self.policy {
             Policy::DryRun | Policy::Guide => return Err(wrong_mode()),
             Policy::Background(_) if !ax => return Err(wrong_mode()),
@@ -400,21 +405,6 @@ impl SafetyGate {
         };
         let input = |op| Ok(Op::Input(op));
         match action {
-            AgentAction::AxInvoke { id, action } => {
-                ctx.seen.check_node(ctx.now, id)?;
-                let offered = ctx.now.tree.get(id).map_or(&[][..], |n| &n.actions);
-                let chosen = match action {
-                    Some(wanted) => offered.iter().find(|a| *a == wanted),
-                    None => offered.first(),
-                };
-                let action = chosen
-                    .ok_or_else(|| Refusal::Invalid(format!("{id} does not offer that action")))?
-                    .clone();
-                Ok(Op::Ax(AxOp::Invoke {
-                    id: id.clone(),
-                    action,
-                }))
-            }
             AgentAction::AxSetValue { id, value } => {
                 ctx.seen.check_node(ctx.now, id)?;
                 Ok(Op::Ax(AxOp::SetValue {
@@ -423,28 +413,50 @@ impl SafetyGate {
                 }))
             }
             AgentAction::Click {
+                target: Target::AxId(id),
+                button: MouseButton::Left,
+                count,
+            } if matches!(self.policy, Policy::Background(_)) && *count == ClickCount::ONE => {
+                ctx.seen.check_node(ctx.now, id)?;
+                let action = ctx
+                    .now
+                    .tree
+                    .get(id)
+                    .and_then(|n| n.actions.first())
+                    .cloned()
+                    .ok_or_else(|| {
+                        Refusal::Invalid(format!("{id} does not offer any accessibility action"))
+                    })?;
+                Ok(Op::Ax(AxOp::Invoke {
+                    id: id.clone(),
+                    action,
+                }))
+            }
+            AgentAction::Click {
                 target,
                 button,
                 count,
-            } => {
-                if !(1..=3).contains(count) {
-                    return Err(Refusal::Invalid(format!("click count {count}")));
-                }
-                input(InputOp::Click {
-                    at: point(target)?,
-                    button: *button,
-                    count: *count,
-                })
-            }
+            } => input(InputOp::Click {
+                at: point(target)?,
+                button: *button,
+                count: count.get(),
+            }),
             AgentAction::Drag { from, to } => input(InputOp::Drag {
                 from: point(from)?,
                 to: point(to)?,
             }),
-            AgentAction::Scroll { target, dx, dy } => input(InputOp::Scroll {
-                at: point(target)?,
-                dx: *dx,
-                dy: *dy,
-            }),
+            AgentAction::Scroll { target, dx, dy } => {
+                if let Target::AxId(id) = target {
+                    ctx.seen.check_node(ctx.now, id)?;
+                }
+                let at = locate_scroll(target, ctx.seen)?;
+                ctx.seen.check_point(ctx.now, at)?;
+                input(InputOp::Scroll {
+                    at,
+                    dx: dx.get(),
+                    dy: dy.get(),
+                })
+            }
             AgentAction::TypeText { text } => {
                 ctx.seen.check_focus(ctx.now)?;
                 input(InputOp::TypeText(text.clone()))
@@ -480,11 +492,6 @@ impl SafetyGate {
             AgentAction::Drag { .. } => {
                 let to = on.get(1).cloned().unwrap_or_else(nowhere);
                 press(&first).worst(press(&to))
-            }
-            AgentAction::AxInvoke { action, .. } => {
-                let verb = action.as_deref().and_then(risky_word);
-                let verb = verb.map(|w| Risk::Risky(format!("The action is called \"{w}\"")));
-                press(&first).worst(verb.unwrap_or(harmless))
             }
             AgentAction::AxSetValue { value, .. } => match &first {
                 Landing::Unknown(why) => {
@@ -603,12 +610,6 @@ impl SafetyGate {
         };
         let secret = |n: Option<&AxNode>| n.is_some_and(|n| n.sensitive);
         let what = match action {
-            AgentAction::AxInvoke { id, action } => {
-                format!(
-                    "invoke {} on {id}",
-                    action.as_deref().unwrap_or("default action")
-                )
-            }
             AgentAction::AxSetValue { id, value } => {
                 format!("set {id} to {}", shown(value, secret(snap.tree.get(id))))
             }
@@ -617,11 +618,11 @@ impl SafetyGate {
                 button,
                 count,
             } => {
-                format!("{button:?} click x{count} at {}", at(target, 0))
+                format!("{button:?} click x{} at {}", count.get(), at(target, 0))
             }
             AgentAction::Drag { from, to } => format!("drag {} to {}", at(from, 0), at(to, 1)),
             AgentAction::Scroll { target, dx, dy } => {
-                format!("scroll ({dx}, {dy}) at {}", at(target, 0))
+                format!("scroll ({}, {}) at {}", dx.get(), dy.get(), at(target, 0))
             }
             AgentAction::TypeText { text } => {
                 format!("type {}", shown(text, secret(snap.tree.focused())))
@@ -630,7 +631,7 @@ impl SafetyGate {
             AgentAction::GuideDraw { commands } => {
                 format!("draw {} overlay item(s)", commands.len())
             }
-            AgentAction::Wait { ms } => format!("wait {ms} ms"),
+            AgentAction::Wait { ms } => format!("wait {} ms", ms.get()),
             AgentAction::Done { summary } => format!("done: {summary}"),
         };
         match risk {
@@ -660,6 +661,28 @@ pub fn locate(target: &Target, snap: &ScreenSnapshot) -> Result<GlobalPt, Refusa
         Ok(p)
     } else {
         Err(Refusal::Stale(Stale::OffDisplay))
+    }
+}
+
+/// Resolve a scroll target, falling back to the center of the node's visible intersection with
+/// the captured display when a tall node's own center falls off-display.
+pub fn locate_scroll(target: &Target, snap: &ScreenSnapshot) -> Result<GlobalPt, Refusal> {
+    match locate(target, snap) {
+        Ok(p) => Ok(p),
+        Err(Refusal::Stale(Stale::OffDisplay)) => {
+            let Target::AxId(id) = target else {
+                return Err(Refusal::Stale(Stale::OffDisplay));
+            };
+            let visible = snap
+                .tree
+                .get(id)
+                .and_then(|n| n.bounds)
+                .and_then(|b| b.intersect(snap.display.rect))
+                .map(|r| r.center())
+                .ok_or(Refusal::Stale(Stale::OffDisplay))?;
+            Ok(visible)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1015,7 +1038,7 @@ mod tests {
 
         fn landings(&self, action: &AgentAction) -> Vec<Landing> {
             let hit = |at| Ok(fakes::hit(self.now.tree.nodes(), at));
-            landing::resolve(action, &self.seen, &self.now, hit, || true)
+            landing::resolve(action, RunMode::Drive, &self.seen, &self.now, hit, || true)
         }
 
         fn ctx<'a>(&'a self, landings: &'a [Landing]) -> GateContext<'a> {
@@ -1042,14 +1065,7 @@ mod tests {
         AgentAction::Click {
             target: Target::AxId(id.into()),
             button: MouseButton::Left,
-            count: 1,
-        }
-    }
-
-    fn invoke(id: &str) -> AgentAction {
-        AgentAction::AxInvoke {
-            id: id.into(),
-            action: None,
+            count: ClickCount::ONE,
         }
     }
 
@@ -1067,7 +1083,6 @@ mod tests {
     fn writes() -> Vec<AgentAction> {
         let at = || Target::AxId(fakes::SAVE.into());
         vec![
-            invoke(fakes::SAVE),
             AgentAction::AxSetValue {
                 id: fakes::EMAIL.into(),
                 value: "x".into(),
@@ -1079,8 +1094,8 @@ mod tests {
             },
             AgentAction::Scroll {
                 target: at(),
-                dx: 0,
-                dy: 1,
+                dx: crate::action::ScrollNotches::ZERO,
+                dy: crate::action::ScrollNotches::new(1).unwrap(),
             },
             typed("x"),
             chord(&[], "a"),
@@ -1147,7 +1162,12 @@ mod tests {
             let verdict = world.judge(&mut gate, &action);
             if matches!(
                 action,
-                AgentAction::AxInvoke { .. } | AgentAction::AxSetValue { .. }
+                AgentAction::AxSetValue { .. }
+                    | AgentAction::Click {
+                        target: Target::AxId(_),
+                        button: MouseButton::Left,
+                        ..
+                    }
             ) {
                 assert!(
                     matches!(verdict, Verdict::Allow(Allowed::Ax(_))),
@@ -1156,6 +1176,27 @@ mod tests {
             } else {
                 assert_eq!(verdict, Verdict::Refuse(Refusal::Mode(RunMode::Background)));
             }
+        }
+        // Coordinate, right, and double clicks stay refused in Background.
+        let refused = [
+            click_at(2140.0, 116.0),
+            AgentAction::Click {
+                target: Target::AxId(fakes::SAVE.into()),
+                button: MouseButton::Right,
+                count: ClickCount::ONE,
+            },
+            AgentAction::Click {
+                target: Target::AxId(fakes::SAVE.into()),
+                button: MouseButton::Left,
+                count: ClickCount::TWO,
+            },
+        ];
+        for action in refused {
+            assert_eq!(
+                world.judge(&mut gate, &action),
+                Verdict::Refuse(Refusal::Mode(RunMode::Background)),
+                "{action:?}"
+            );
         }
     }
 
@@ -1168,18 +1209,18 @@ mod tests {
         };
         let mut gate = SafetyGate::background(APP);
         assert!(matches!(
-            world.judge(&mut gate, &invoke(fakes::SAVE)),
+            world.judge(&mut gate, &click(fakes::SAVE)),
             Verdict::Allow(_)
         ));
 
         for holder in [Some(recycled), None] {
             world.bound_process = holder;
-            let verdict = world.judge(&mut gate, &invoke(fakes::SAVE));
+            let verdict = world.judge(&mut gate, &click(fakes::SAVE));
             assert_eq!(verdict, Verdict::Refuse(Refusal::WrongProcess));
         }
         world.bound_process = Some(recycled);
         let mut other = SafetyGate::background(recycled);
-        let verdict = world.judge(&mut other, &invoke(fakes::SAVE));
+        let verdict = world.judge(&mut other, &click(fakes::SAVE));
         assert_eq!(verdict, Verdict::Refuse(Refusal::WrongProcess));
     }
 
@@ -1226,7 +1267,7 @@ mod tests {
         AgentAction::Click {
             target: Target::Global(GlobalPt { x, y }),
             button: MouseButton::Left,
-            count: 1,
+            count: ClickCount::ONE,
         }
     }
 
@@ -1323,7 +1364,6 @@ mod tests {
         for action in [
             click(fakes::DELETE),
             click_at(label.x, label.y),
-            invoke(fakes::DELETE),
             click(fakes::PASSWORD),
             chord(&[], "Delete"),
             chord(&[Modifier::Ctrl], "Return"),
@@ -1350,7 +1390,6 @@ mod tests {
         for action in [
             click(fakes::SAVE),
             click(fakes::EMAIL),
-            invoke(fakes::SAVE),
             typed("farm dropdown payload"),
             chord(&[], "space"),
             #[cfg(not(target_os = "macos"))]
@@ -1815,6 +1854,7 @@ mod tests {
         world.now.window.as_mut().unwrap().class = "Alacritty".into();
         let resolved = landing::resolve(
             &chord(&[], "e"),
+            RunMode::Drive,
             &world.now,
             &world.now,
             |_| Ok(AxTree::default()),
@@ -1855,13 +1895,13 @@ mod tests {
     fn background_confirms_destructive_invokes_too() {
         let mut world = World::new();
         let mut gate = SafetyGate::background(APP);
-        let verdict = world.judge(&mut gate, &invoke(fakes::DELETE));
+        let verdict = world.judge(&mut gate, &click(fakes::DELETE));
         assert!(
             matches!(verdict, Verdict::NeedsConfirmation { .. }),
             "{verdict:?}"
         );
         world.armed.clear();
-        let verdict = world.judge(&mut gate, &invoke(fakes::DELETE));
+        let verdict = world.judge(&mut gate, &click(fakes::DELETE));
         assert_eq!(verdict, Verdict::Refuse(Refusal::NoStopChannel));
     }
 
@@ -1922,7 +1962,7 @@ mod tests {
         let by_point = AgentAction::Click {
             target: Target::Global(save),
             button: MouseButton::Left,
-            count: 1,
+            count: ClickCount::ONE,
         };
         // Without controls, nothing tells a video from something new in its place.
         let mut bare = World::new();
@@ -1967,11 +2007,57 @@ mod tests {
                 y: -211.0,
             }),
             button: MouseButton::Left,
-            count: 1,
+            count: ClickCount::ONE,
         };
         assert_eq!(
             world.judge(&mut SafetyGate::drive(), &off),
             Verdict::Refuse(Refusal::Stale(Stale::OffDisplay))
+        );
+    }
+
+    #[test]
+    fn scroll_uses_visible_center_for_partially_offscreen_nodes() {
+        let mut world = World::new();
+        let display = world.seen.display.rect;
+        // Center is below the display, while the top 200px remain visible.
+        let mut tall = AxNode {
+            id: "a_tall".into(),
+            role: "panel".into(),
+            name: "Feed".into(),
+            bounds: Some(GlobalRect::new(
+                display.x + 100.0,
+                display.y + display.h - 200.0,
+                300.0,
+                1000.0,
+            )),
+            ..AxNode::default()
+        };
+        let mut away = AxNode {
+            id: "a_away".into(),
+            role: "panel".into(),
+            name: "Far".into(),
+            bounds: Some(GlobalRect::new(
+                display.x + display.w + 50.0,
+                display.y,
+                100.0,
+                100.0,
+            )),
+            ..AxNode::default()
+        };
+        tall.actions.clear();
+        away.actions.clear();
+        let mut nodes = world.now.tree.nodes().to_vec();
+        nodes.push(tall);
+        nodes.push(away);
+        world.now.tree = AxTree::new(nodes, false);
+        world.seen = world.now.clone();
+
+        let p = locate_scroll(&Target::AxId("a_tall".into()), &world.seen).unwrap();
+        assert_eq!(p.x, display.x + 250.0);
+        assert_eq!(p.y, display.y + display.h - 100.0);
+        assert_eq!(
+            locate_scroll(&Target::AxId("a_away".into()), &world.seen),
+            Err(Refusal::Stale(Stale::OffDisplay))
         );
     }
 }
