@@ -20,11 +20,10 @@
 //! # Ok::<(), String>(())
 //! ```
 //!
-//! The overlay never acts on the desktop. "Run Now" only reports the user's approval; the
-//! safety gate still holds a destructive action until its countdown ends. Stop and Cancel are
-//! intents too, and only the application can make them stop the run. Esc reaches the overlay
-//! only while one of its surfaces has the keyboard, so the application should bind a global
-//! Esc during a run and dispatch [`UiMsg::Escape`].
+//! The overlay never acts on the desktop. Allow, Don't run, Stop and Cancel are intents, and
+//! only the application can make them answer or stop the run. Esc reaches the overlay only
+//! while one of its surfaces has the keyboard, so the application should bind a global Esc
+//! during a run and dispatch [`UiMsg::Escape`].
 
 #![forbid(unsafe_code)]
 

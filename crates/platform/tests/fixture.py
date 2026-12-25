@@ -36,6 +36,14 @@ for label in ("Save", "Delete account"):
     button = Gtk.Button(label=label, halign=Gtk.Align.START)
     button.connect("clicked", lambda _, l=label: say("clicked", l))
     box.add(button)
+# Gtk.Label has no GdkWindow, so raw clicks/drags/scrolls still reach `window`
+# while AT-SPI reports a named label instead of an unknown empty box.
+area = Gtk.Label(label="Open area")
+area.set_halign(Gtk.Align.FILL)
+area.set_valign(Gtk.Align.FILL)
+area.set_hexpand(True)
+area.set_vexpand(True)
+box.pack_end(area, True, True, 0)
 window.add(box)
 window.show_all()
 

@@ -339,6 +339,8 @@ pub enum Stale {
     Node(String),
     #[error("keyboard focus moved")]
     Focus,
+    #[error("the target is no longer what the user was asked about")]
+    Landing,
 }
 
 impl ScreenSnapshot {

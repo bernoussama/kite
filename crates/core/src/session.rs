@@ -1,15 +1,18 @@
 //! Observe, then act through the gate. This is the only path from an
 //! [`AgentAction`] to a backend.
 
-use crate::action::{AgentAction, OverlayCmd};
+use crate::action::{AgentAction, OverlayCmd, RunMode};
 use crate::coords::DisplayRect;
+use crate::landing::{self, Landing};
 use crate::os::{Platform, PlatformError, Result, WindowQuery};
-use crate::safety::{Allowed, GateContext, Refusal, SafetyGate, Ticket, Verdict};
+use crate::safety::{Allowed, Answer, Ask, GateContext, Refusal, SafetyGate, Ticket, Verdict};
 use crate::screen_graph::{AxTree, ScreenSnapshot, TileGrid, WindowIdentity};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(20);
+/// Between two hit tests. An app that answers late has drawn again by then.
+const ASK_AGAIN: Duration = Duration::from_millis(40);
 const OBSERVE_ATTEMPTS: usize = 3;
 
 #[derive(Debug, PartialEq)]
@@ -19,7 +22,6 @@ pub enum Outcome {
     /// For the overlay to render.
     Draw(Vec<OverlayCmd>),
     NeedsConfirmation {
-        countdown_secs: u64,
         reason: String,
         ticket: Ticket,
     },
@@ -32,6 +34,7 @@ pub struct Session {
     gate: SafetyGate,
     grids: HashMap<String, TileGrid>,
     display: Option<String>,
+    landings: Vec<Landing>,
 }
 
 impl Session {
@@ -41,6 +44,7 @@ impl Session {
             gate,
             grids: HashMap::new(),
             display: None,
+            landings: Vec::new(),
         }
     }
 
@@ -109,19 +113,92 @@ impl Session {
 
     /// Judge `action`, chosen from `seen`, against the screen as it is now, then run it.
     pub fn step(&mut self, action: &AgentAction, seen: &ScreenSnapshot) -> Result<Outcome> {
-        self.judge(seen, |gate, ctx| gate.evaluate(action, ctx))
+        self.judge(action, seen, |gate, ctx| gate.evaluate(action, ctx))
     }
 
-    /// Wait out a countdown, returning early if stopped, then re-judge and run.
-    pub fn confirm(&mut self, ticket: Ticket, seen: &ScreenSnapshot) -> Result<Outcome> {
-        if let Err(refusal) = self.sleep_until(ticket.ready_at()) {
-            return Ok(Outcome::Refused(refusal));
+    /// Wait out a countdown or for the user's answer, returning early if stopped, then look
+    /// and judge again and run. `answer` is asked again and again for what the user said.
+    pub fn confirm(
+        &mut self,
+        ticket: Ticket,
+        seen: &ScreenSnapshot,
+        answer: &mut dyn FnMut() -> Option<Answer>,
+    ) -> Result<Outcome> {
+        let waited = match ticket.ask() {
+            Ask::Countdown => self.sleep_until(ticket.ends()).map(|()| None),
+            Ask::Yes => self.wait_for_yes(&ticket, answer).map(Some),
+        };
+        let answer = match waited {
+            Ok(answer) => answer,
+            Err(refusal) => return Ok(Outcome::Refused(refusal)),
+        };
+        let action = ticket.action().clone();
+        self.judge(&action, seen, |gate, ctx| gate.confirm(ticket, answer, ctx))
+    }
+
+    /// Input counts as a takeover again before this returns, so it still does during the last
+    /// look at the screen.
+    fn wait_for_yes(
+        &mut self,
+        ticket: &Ticket,
+        answer: &mut dyn FnMut() -> Option<Answer>,
+    ) -> Result<Answer, Refusal> {
+        self.platform.stop.begin_question();
+        let said = loop {
+            match answer() {
+                // Anything sooner was not an answer to this question.
+                Some(Answer::Yes(at)) if ticket.accepts(at) => break Ok(Answer::Yes(at)),
+                Some(Answer::No) => break Err(Refusal::NotApproved),
+                _ if Instant::now() >= ticket.ends() => break Err(Refusal::NotApproved),
+                _ => self.pause(POLL)?,
+            }
+        };
+        while !self.platform.stop.end_question() {
+            self.pause(POLL)?;
         }
-        self.judge(seen, |gate, ctx| gate.confirm(ticket, ctx))
+        said
+    }
+
+    /// What the latest action touched, or would have.
+    pub fn landings(&self) -> &[Landing] {
+        &self.landings
+    }
+
+    /// Work out what `action` would touch right now.
+    fn resolve(&mut self, action: &AgentAction, seen: &ScreenSnapshot, now: &ScreenSnapshot) {
+        let Platform {
+            capture,
+            accessibility,
+            stop,
+            ..
+        } = &mut self.platform;
+        // Guide mode touches nothing.
+        self.landings = if self.gate.mode() == RunMode::Guide {
+            Vec::new()
+        } else {
+            landing::resolve(
+                action,
+                seen,
+                now,
+                |at| {
+                    let window = now.window.as_ref().ok_or("there is no window")?;
+                    match capture.covered(window, at) {
+                        Ok(false) => accessibility.hit(window, at).map_err(|e| e.to_string()),
+                        Ok(true) => Err("another window is on top".into()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                },
+                || {
+                    std::thread::sleep(ASK_AGAIN);
+                    stop.poll().is_none()
+                },
+            )
+        };
     }
 
     fn judge(
         &mut self,
+        action: &AgentAction,
         seen: &ScreenSnapshot,
         decide: impl FnOnce(&mut SafetyGate, &GateContext) -> Verdict,
     ) -> Result<Outcome> {
@@ -130,10 +207,12 @@ impl Session {
         if seen.moves() {
             self.note_movement(&mut now)?;
         }
+        self.resolve(action, seen, &now);
         let bound = self.gate.bound_app();
         let ctx = GateContext {
             seen,
             now: &now,
+            landings: &self.landings,
             armed: &self.platform.stop.armed(),
             bound_process: bound.and_then(|app| self.platform.accessibility.process(app.pid)),
             // Last, so nothing slow sits between this and the decision.
@@ -144,16 +223,8 @@ impl Session {
             Verdict::Allow(allowed) => allowed,
             Verdict::Plan(plan) => return Ok(Outcome::Planned(plan)),
             Verdict::Refuse(refusal) => return Ok(Outcome::Refused(refusal)),
-            Verdict::NeedsConfirmation {
-                countdown_secs,
-                reason,
-                ticket,
-            } => {
-                return Ok(Outcome::NeedsConfirmation {
-                    countdown_secs,
-                    reason,
-                    ticket,
-                });
+            Verdict::NeedsConfirmation { reason, ticket } => {
+                return Ok(Outcome::NeedsConfirmation { reason, ticket });
             }
         };
         match allowed {

@@ -66,16 +66,23 @@ pub struct Reply {
     pub text: String,
 }
 
-/// A destructive action waiting out its countdown.
+/// What a pending safety prompt is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Kite cannot tell what this touches: runs after the countdown unless cancelled.
+    Countdown { input_stops: bool },
+    /// Risky action: runs only if the user explicitly says yes before time runs out.
+    Approval,
+}
+
+/// A safety prompt waiting out its countdown or for the user's yes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CountdownBanner {
-    /// Tells one countdown from the next, so each starts its own clock.
+    /// Tells one prompt from the next, so each starts its own clock.
     pub id: u64,
     pub secs_left: u64,
     pub reason: String,
-    /// The user pressed Run Now. The safety gate still holds the action until the
-    /// countdown ends, so the banner stays up and Cancel keeps working.
-    pub approved: bool,
+    pub kind: PromptKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,7 +216,8 @@ pub enum UiMsg {
         secs_left: u64,
     },
     CancelCountdown,
-    RunNow,
+    AllowAction,
+    DenyAction,
     OpenSettings,
     CloseSettings,
     /// Settings now shows this CLI's models.
@@ -238,8 +246,10 @@ pub enum UserIntent {
     CancelCountdown,
     /// Read a `.hexannotation` package and answer with [`UiMsg::Imported`].
     Import(PathBuf),
-    /// The user approved early. `SafetyGate::confirm` still refuses before its deadline.
-    ApproveCountdown,
+    /// The user explicitly said yes to a risky action.
+    AllowAction,
+    /// The user said no to a risky action.
+    DenyAction,
     /// List what Settings offers: answer with [`UiMsg::Microphones`] and, for a CLI, with
     /// [`UiMsg::Models`].
     FindChoices(Option<CliTool>),
@@ -364,10 +374,23 @@ impl UiState {
                     banner.secs_left = secs_left;
                 }
             }
-            UiMsg::RunNow => {
-                let banner = hud.countdown.as_mut().filter(|b| !b.approved)?;
-                banner.approved = true;
-                return Some(UserIntent::ApproveCountdown);
+            UiMsg::AllowAction => {
+                let banner = hud.countdown.as_ref()?;
+                if banner.kind != PromptKind::Approval {
+                    return None;
+                }
+                hud.countdown = None;
+                self.set_status(Tone::Normal, "Checking");
+                return Some(UserIntent::AllowAction);
+            }
+            UiMsg::DenyAction => {
+                let banner = hud.countdown.as_ref()?;
+                if banner.kind != PromptKind::Approval {
+                    return None;
+                }
+                hud.countdown = None;
+                self.set_status(Tone::Normal, "Cancelled");
+                return Some(UserIntent::DenyAction);
             }
             // An ordinary window, so unlike the overlay it would be in the agent's screenshots.
             UiMsg::OpenSettings if hud.running => {}
@@ -405,8 +428,10 @@ impl UiState {
         self.hud.stopped();
         self.set_status(Tone::Normal, "Stopping");
         Some(match self.hud.countdown.take() {
-            Some(_) => UserIntent::CancelCountdown,
-            None => UserIntent::Stop,
+            Some(banner) if matches!(banner.kind, PromptKind::Countdown { .. }) => {
+                UserIntent::CancelCountdown
+            }
+            _ => UserIntent::Stop,
         })
     }
 
@@ -550,23 +575,40 @@ impl UiState {
                 }
                 self.set_status(Tone::Normal, describe(action));
             }
-            RunEvent::ActionExecuted(action) => {
+            RunEvent::ActionExecuted(action, _) => {
                 if let Some(target) = pointer_target(action, true) {
                     self.scene.point_at(target);
                 }
                 self.log(Tone::Normal, describe(action));
             }
             RunEvent::GuideDraw(commands) => self.scene.draw(commands),
-            RunEvent::CountdownStarted { secs, reason } => {
+            RunEvent::CountdownStarted {
+                secs,
+                reason,
+                input_stops,
+            } => {
                 self.hud.pen_active = false;
                 self.countdowns += 1;
                 self.hud.countdown = Some(CountdownBanner {
                     id: self.countdowns,
                     secs_left: *secs,
                     reason: reason.clone(),
-                    approved: false,
+                    kind: PromptKind::Countdown {
+                        input_stops: *input_stops,
+                    },
                 });
                 self.set_status(Tone::Normal, "Counting down");
+            }
+            RunEvent::ApprovalAsked { secs, reason } => {
+                self.hud.pen_active = false;
+                self.countdowns += 1;
+                self.hud.countdown = Some(CountdownBanner {
+                    id: self.countdowns,
+                    secs_left: *secs,
+                    reason: reason.clone(),
+                    kind: PromptKind::Approval,
+                });
+                self.set_status(Tone::Normal, "Waiting for your yes");
             }
             RunEvent::Refused(Refusal::Stopped(channel)) => {
                 self.hud.stopped();
@@ -987,10 +1029,13 @@ mod tests {
         );
         assert!(ui.hud.log.is_empty(), "a plan is not yet a step");
         let corner = Target::Norm(NormPt::new(0.0, 0.0).unwrap());
-        ui.apply_run_event(&RunEvent::ActionExecuted(AgentAction::Drag {
-            from: save.clone(),
-            to: corner,
-        }));
+        ui.apply_run_event(&RunEvent::ActionExecuted(
+            AgentAction::Drag {
+                from: save.clone(),
+                to: corner,
+            },
+            Vec::new(),
+        ));
         assert_eq!(
             ui.scene.cursor,
             Some(GlobalPt {
@@ -1012,6 +1057,7 @@ mod tests {
         ui.apply_run_event(&RunEvent::CountdownStarted {
             secs: 5,
             reason: "Delete".into(),
+            input_stops: false,
         });
         assert_eq!(ui.hud.form, HudForm::Orb, "it shows beside the orb");
         assert_eq!(ui.hud.countdown.as_ref().unwrap().secs_left, 5);
@@ -1034,6 +1080,7 @@ mod tests {
         let countdown = RunEvent::CountdownStarted {
             secs: 5,
             reason: "Delete".into(),
+            input_stops: false,
         };
         for msg in [UiMsg::CancelCountdown, UiMsg::Escape, UiMsg::Stop] {
             let mut ui = ui();
@@ -1044,6 +1091,40 @@ mod tests {
             assert_eq!(ui.update(msg.clone()), Some(UserIntent::Stop));
             assert_eq!(ui.end_run(), None);
             assert_eq!(ui.update(msg), None);
+        }
+    }
+
+    #[test]
+    fn approval_prompts_emit_allow_or_deny_and_ignore_countdown_actions() {
+        let asked = RunEvent::ApprovalAsked {
+            secs: 60,
+            reason: "Post".into(),
+        };
+        let countdown = RunEvent::CountdownStarted {
+            secs: 5,
+            reason: "Unknown".into(),
+            input_stops: false,
+        };
+        let mut ui = ui();
+        assert_eq!(ui.update(UiMsg::AllowAction), None);
+        assert_eq!(ui.update(UiMsg::DenyAction), None);
+        ui.apply_run_event(&countdown);
+        assert_eq!(ui.update(UiMsg::AllowAction), None);
+        assert_eq!(ui.update(UiMsg::DenyAction), None);
+
+        ui.apply_run_event(&asked);
+        assert_eq!(ui.update(UiMsg::AllowAction), Some(UserIntent::AllowAction));
+        assert!(ui.hud.countdown.is_none());
+        assert_eq!(ui.hud.status.text, "Checking");
+
+        ui.apply_run_event(&asked);
+        assert_eq!(ui.update(UiMsg::DenyAction), Some(UserIntent::DenyAction));
+        assert!(ui.hud.countdown.is_none());
+        assert_eq!(ui.hud.status.text, "Cancelled");
+
+        for msg in [UiMsg::Stop, UiMsg::Escape] {
+            ui.apply_run_event(&asked);
+            assert_eq!(ui.update(msg), Some(UserIntent::Stop));
         }
     }
 

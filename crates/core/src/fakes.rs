@@ -2,7 +2,7 @@
 //! display and one sign-in window. Clone a fake before boxing it to keep a handle on
 //! its state.
 
-use crate::coords::{DisplayRect, GlobalRect};
+use crate::coords::{DisplayRect, GlobalPt, GlobalRect};
 use crate::os::*;
 use crate::safety::Permit;
 use crate::screen_graph::*;
@@ -131,6 +131,10 @@ impl ScreenCapture for FakeScreenCapture {
             WindowQuery::Of(process) => w.process == process,
         }))
     }
+
+    fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct AxState {
@@ -138,6 +142,18 @@ pub struct AxState {
     pub nodes: Vec<AxNode>,
     pub process: Option<ProcessRef>,
     pub performed: Vec<AxOp>,
+}
+
+/// The last node listed at a point is the one on top, as in an app that draws in order.
+pub fn hit(nodes: &[AxNode], at: GlobalPt) -> AxTree {
+    let on_top = |n: &&AxNode| n.bounds.is_some_and(|b| b.contains(at));
+    let mut chain = Vec::new();
+    let mut next = nodes.iter().rfind(on_top);
+    while let Some(node) = next {
+        chain.push(node.clone());
+        next = nodes.iter().find(|n| Some(&n.id) == node.parent.as_ref());
+    }
+    AxTree::new(chain, false)
 }
 
 #[derive(Clone)]
@@ -156,6 +172,10 @@ impl Default for FakeAccessibility {
 impl Accessibility for FakeAccessibility {
     fn snapshot(&mut self, _: &WindowIdentity) -> Result<AxTree> {
         Ok(AxTree::new(self.0.borrow().nodes.clone(), false))
+    }
+
+    fn hit(&mut self, _: &WindowIdentity, at: GlobalPt) -> Result<AxTree> {
+        Ok(hit(&self.0.borrow().nodes, at))
     }
 
     fn perform(&mut self, permit: Permit<AxOp>, _: ProcessRef) -> Result<()> {
@@ -192,6 +212,12 @@ impl InputInjector for FakeInputInjector {
 pub struct StopState {
     pub armed: Vec<StopChannel>,
     pub fired: Option<StopChannel>,
+    /// The user has a question to answer.
+    pub asking: bool,
+    /// How many questions there were.
+    pub questions: usize,
+    /// How often anyone looked since it fired. A wait that goes on regardless looks a lot.
+    pub ignored: usize,
 }
 
 #[derive(Clone)]
@@ -200,7 +226,23 @@ pub struct FakeStopMonitor(pub Rc<RefCell<StopState>>);
 impl Default for FakeStopMonitor {
     fn default() -> Self {
         let armed = vec![StopChannel::StopFile];
-        Self(Rc::new(RefCell::new(StopState { armed, fired: None })))
+        Self(Rc::new(RefCell::new(StopState {
+            armed,
+            fired: None,
+            asking: false,
+            questions: 0,
+            ignored: 0,
+        })))
+    }
+}
+
+impl FakeStopMonitor {
+    /// The user moves the mouse or presses a key.
+    pub fn touch(&self) {
+        let mut state = self.0.borrow_mut();
+        if !state.asking {
+            state.fired = Some(StopChannel::PhysicalInput);
+        }
     }
 }
 
@@ -210,7 +252,20 @@ impl StopMonitor for FakeStopMonitor {
     }
 
     fn poll(&mut self) -> Option<StopChannel> {
-        self.0.borrow().fired
+        let mut state = self.0.borrow_mut();
+        state.ignored += usize::from(state.fired.is_some());
+        state.fired
+    }
+
+    fn begin_question(&mut self) {
+        let mut state = self.0.borrow_mut();
+        state.asking = true;
+        state.questions += 1;
+    }
+
+    fn end_question(&mut self) -> bool {
+        self.0.borrow_mut().asking = false;
+        true
     }
 }
 

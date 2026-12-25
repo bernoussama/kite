@@ -5,8 +5,8 @@
 use kite_core::action::{AgentAction, Modifier, MouseButton, Target};
 use kite_core::coords::{DisplayRect, GlobalPt};
 use kite_core::fakes::FakeStopMonitor;
-use kite_core::os::{Result, ScreenCapture, WindowQuery};
-use kite_core::safety::{Refusal, SafetyGate};
+use kite_core::os::{PlatformError, Result, ScreenCapture, WindowQuery};
+use kite_core::safety::{Ask, Refusal, SafetyGate};
 use kite_core::screen_graph::{Frame, ScreenSnapshot, WindowIdentity};
 use kite_core::session::{Outcome, Session};
 use std::process::{Child, Command};
@@ -27,6 +27,9 @@ impl ScreenCapture for Pinned {
     }
     fn window(&mut self, _: WindowQuery) -> Result<Option<WindowIdentity>> {
         Ok(Some(self.window.clone()))
+    }
+    fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -86,9 +89,10 @@ fn id(snap: &ScreenSnapshot, name: &str) -> Option<String> {
 fn act(session: &mut Session, action: impl Fn(&ScreenSnapshot) -> AgentAction) -> Outcome {
     eventually("a steady target", || {
         let seen = session.observe().unwrap();
-        match session.step(&action(&seen), &seen).unwrap() {
-            Outcome::Refused(Refusal::Stale(_)) => None,
-            outcome => Some(outcome),
+        match session.step(&action(&seen), &seen) {
+            Ok(Outcome::Refused(Refusal::Stale(_))) | Err(PlatformError::Stopped(_)) => None,
+            Ok(outcome) => Some(outcome),
+            Err(e) => panic!("{e}"),
         }
     })
 }
@@ -116,6 +120,17 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     });
     assert_eq!(seen.tree.nodes().iter().filter(|n| n.sensitive).count(), 1);
     assert!(!format!("{:?}", seen.tree).contains("correct-horse"));
+    let save_node = seen
+        .tree
+        .nodes()
+        .iter()
+        .find(|n| n.name == "Save")
+        .expect("Save node");
+    assert!(
+        save_node.actions.iter().any(|a| a == "click"),
+        "expected real action name 'click', got {:?}",
+        save_node.actions
+    );
 
     let click = |target| AgentAction::Click {
         target,
@@ -126,37 +141,56 @@ fn drives_a_real_window_on_a_negative_origin_display() {
     assert_eq!(act(&mut drive, |s| click(on(s, "Save"))), Outcome::Executed);
     logged("clicked Save");
     let outcome = act(&mut drive, |s| click(on(s, "Delete account")));
-    assert!(
-        matches!(outcome, Outcome::NeedsConfirmation { .. }),
-        "{outcome:?}"
-    );
+    match outcome {
+        Outcome::NeedsConfirmation { ticket, .. } => assert_eq!(ticket.ask(), Ask::Yes),
+        other => panic!("{other:?}"),
+    }
 
-    // An empty area, so the window itself reports where the pointer landed.
-    let (dx, dy) = (400.0, 500.0);
     let at = |x: f64, y: f64| {
         Target::Global(GlobalPt {
             x: display.rect.x + x,
             y: display.rect.y + y,
         })
     };
+    // An empty margin corner of the window has no named control: unknown target -> countdown.
+    match act(&mut drive, |_| click(at(10.0, 10.0))) {
+        Outcome::NeedsConfirmation { ticket, .. } => assert_eq!(ticket.ask(), Ask::Countdown),
+        other => panic!("{other:?}"),
+    }
+
+    // A named label with no GdkWindow, so raw clicks/drags/scrolls reach `window`.
+    let area = seen
+        .tree
+        .nodes()
+        .iter()
+        .find(|n| n.name == "Open area")
+        .and_then(|n| n.bounds)
+        .expect("Open area bounds");
+    let (dx, dy) = (
+        (area.center().x - display.rect.x).round(),
+        (area.center().y - display.rect.y).round(),
+    );
     assert_eq!(act(&mut drive, |_| click(at(dx, dy))), Outcome::Executed);
-    logged("press 400 500");
+    logged(&format!("press {dx:.0} {dy:.0}"));
     // Longer than a double click may take. GTK would report one as a press without a release.
     std::thread::sleep(Duration::from_millis(600));
     let count = |line: &str| events().lines().filter(|l| *l == line).count();
-    let first = count("release 400 500");
+    let release_line = format!("release {dx:.0} {dy:.0}");
+    let press_line = format!("press {dx:.0} {dy:.0}");
+    let first = count(&release_line);
     assert_eq!(act(&mut drive, |_| click(at(dx, dy))), Outcome::Executed);
     eventually("the second click", || {
-        (count("release 400 500") == 2 * first).then_some(())
+        (count(&release_line) == 2 * first).then_some(())
     });
-    assert_eq!(count("press 400 500"), 2 * first, "not a double click");
+    assert_eq!(count(&press_line), 2 * first, "not a double click");
+    let (fx, fy, tx, ty) = (dx - 100.0, dy - 50.0, dx + 100.0, dy + 50.0);
     let drag = |_: &ScreenSnapshot| AgentAction::Drag {
-        from: at(300.0, 450.0),
-        to: at(500.0, 550.0),
+        from: at(fx, fy),
+        to: at(tx, ty),
     };
     assert_eq!(act(&mut drive, drag), Outcome::Executed);
-    logged("press 300 450");
-    logged("release 500 550");
+    logged(&format!("press {fx:.0} {fy:.0}"));
+    logged(&format!("release {tx:.0} {ty:.0}"));
     let scroll = |_: &ScreenSnapshot| AgentAction::Scroll {
         target: at(dx, dy),
         dx: 0,

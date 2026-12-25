@@ -135,7 +135,7 @@ enum Command {
         /// Use the built-in fake desktop and a deterministic scripted provider
         #[arg(long)]
         fake: bool,
-        /// Let destructive Drive/Background actions run their countdown instead of denying
+        /// Let unknown-target countdowns and risky confirmations run instead of denying
         #[arg(long)]
         allow_confirm: bool,
         /// Override the memory/timing directory
@@ -644,12 +644,15 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
         RunEvent::Observed(_) => {}
         RunEvent::Thinking => println!("thinking..."),
         RunEvent::ActionPlanned(action) => println!("planned   {}", describe(&action)),
-        RunEvent::ActionExecuted(action) => println!("executed  {}", describe(&action)),
+        RunEvent::ActionExecuted(action, _) => println!("executed  {}", describe(&action)),
         RunEvent::GuideDraw(commands) => {
             println!("overlay   {} command(s)", commands.len());
         }
-        RunEvent::CountdownStarted { secs, reason } => {
+        RunEvent::CountdownStarted { secs, reason, .. } => {
             println!("countdown {secs}s: {reason}");
+        }
+        RunEvent::ApprovalAsked { secs, reason } => {
+            println!("confirm   {secs}s: {reason}");
         }
         RunEvent::Refused(refusal) => println!("refused   {refusal}"),
         RunEvent::Done(summary) => println!("done      {summary}"),

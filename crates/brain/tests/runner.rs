@@ -8,17 +8,17 @@ use kite_brain::runner::{
 };
 use kite_brain::trace;
 use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
+use kite_core::coords::GlobalPt;
 use kite_core::fakes::{
     self, APP, DELETE, EMAIL, FAKE_SECRET, FakeAccessibility, FakeInputInjector, FakeScreenCapture,
     FakeStopMonitor, PASSWORD, SAVE,
 };
 use kite_core::os::{AxOp, InputOp, StopChannel};
-use kite_core::safety::{Refusal, SafetyGate};
+use kite_core::safety::{Answer, Refusal, SafetyGate};
 use kite_core::screen_graph::{PixelRect, Stale};
 use kite_core::session::Session;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 struct Rig {
     session: Session,
@@ -61,6 +61,18 @@ impl Rig {
 fn click(id: &str) -> AgentAction {
     AgentAction::Click {
         target: Target::AxId(id.into()),
+        button: MouseButton::Left,
+        count: 1,
+    }
+}
+
+/// A click on a spot of the window that has nothing in it.
+fn nowhere() -> AgentAction {
+    AgentAction::Click {
+        target: Target::Global(GlobalPt {
+            x: 2700.0,
+            y: 400.0,
+        }),
         button: MouseButton::Left,
         count: 1,
     }
@@ -263,7 +275,7 @@ fn drive_runs_actions_and_stops_mid_batch_when_the_stop_monitor_fires() {
             &mut rig.session,
             request("click save", RunMode::Drive),
             move |event| {
-                if let RunEvent::ActionExecuted(action) = &event
+                if let RunEvent::ActionExecuted(action, _) = &event
                     && matches!(action, AgentAction::Click { target: Target::AxId(id), .. } if id == SAVE)
                 {
                     stop.0.borrow_mut().fired = Some(StopChannel::StopFile);
@@ -346,21 +358,20 @@ fn drive_headless_confirmation_is_denied_without_sleeping() {
         vec![click(DELETE), done("should not run")],
         vec![done("cancelled")],
     ]);
-    let started = Instant::now();
     let (summary, events) = run(
         &mut rig,
         config,
         &provider,
         request("delete account", RunMode::Drive),
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(rig.stop.0.borrow().questions, 0, "nobody was there to ask");
     assert_eq!(summary.outcome, RunOutcome::Done("cancelled".into()));
     assert_eq!(summary.turns, 2);
     assert_eq!(summary.refused, 1);
     assert!(rig.input.0.borrow().is_empty());
     assert!(events.iter().any(|e| matches!(
         e,
-        RunEvent::CountdownStarted { secs: 5, reason } if reason.contains("delete")
+        RunEvent::ApprovalAsked { reason, .. } if reason.contains("Delete account")
     )));
     assert!(events.iter().any(|e| matches!(e, RunEvent::Refused(_))));
     let requests = provider.requests();
@@ -380,14 +391,13 @@ fn drive_confirmation_calls_session_confirm_and_obeys_stop() {
     let mut config = rig.config();
     config.headless_deny_confirm = false;
     let provider = ScriptedFakeProvider::new(vec![
-        vec![click(DELETE), done("should not run")],
+        vec![nowhere(), done("should not run")],
         vec![done("unused")],
     ]);
     let stop = rig.stop.clone();
     let events = Rc::new(RefCell::new(Vec::new()));
     let sink = events.clone();
     let mut runner = AgentRunner::new(Box::new(provider.clone()), config);
-    let started = Instant::now();
     let summary = runner
         .run(
             &mut rig.session,
@@ -400,10 +410,7 @@ fn drive_confirmation_calls_session_confirm_and_obeys_stop() {
             },
         )
         .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "stopped countdown should return immediately"
-    );
+    assert!(rig.stop.0.borrow().ignored < 5, "it waited on");
     assert_eq!(summary.outcome, RunOutcome::Stopped(StopChannel::StopFile));
     assert_eq!(summary.turns, 1);
     assert!(rig.input.0.borrow().is_empty());
@@ -671,4 +678,44 @@ fn a_run_knows_what_was_asked_and_done_before_it() {
         assert!(asked[1].contains(part), "{part} in {}", asked[1]);
     }
     assert!(asked[7].contains("request 2") && !asked[7].contains("request 1\""));
+}
+
+#[test]
+fn what_an_action_touched_is_the_same_in_the_history_and_the_trace() {
+    let mut rig = Rig::new(SafetyGate::drive());
+    let provider = ScriptedFakeProvider::new(vec![
+        vec![click(DELETE), done("not yet")],
+        vec![click(SAVE)],
+        vec![done("saved")],
+    ]);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let config = rig.config();
+    let mut runner = AgentRunner::new(Box::new(provider.clone()), config)
+        .answered_by(Box::new(|| Some(Answer::No)));
+    let summary = runner
+        .run(
+            &mut rig.session,
+            request("tidy up", RunMode::Drive),
+            move |event| sink.borrow_mut().push(event),
+        )
+        .unwrap();
+    assert_eq!(summary.outcome, RunOutcome::Done("saved".into()));
+    assert_eq!(rig.input.0.borrow().len(), 1);
+    let requests = provider.requests();
+    let told = |turn: usize, words: &str| {
+        let history = &requests[turn].history;
+        assert!(
+            history.iter().any(|t| t.text.contains(words)),
+            "{history:?}"
+        );
+    };
+    told(1, "on button \"Delete account\"");
+    told(1, "did not say yes");
+    told(2, "on button \"Save\"");
+    let traces = rig.memory.path().join("traces");
+    let run = std::fs::read_dir(traces).unwrap().next().unwrap().unwrap();
+    let trace = std::fs::read_to_string(run.path().join("trace.jsonl")).unwrap();
+    let did = trace.lines().find(|l| l.contains("\"did\"")).unwrap();
+    assert!(did.contains(r#""name":"Save""#), "{did}");
 }

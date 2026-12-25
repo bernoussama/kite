@@ -28,8 +28,9 @@ words arrive, together with anything already typed or drawn:
 | Background | Works in the app in front through accessibility, without your pointer. |
 | Drive | Uses the pointer and keyboard. Let go of both: touching either stops it. |
 
-Anything destructive counts down for five seconds first. Cancel, Stop, the stop hotkey and
-`kite stop` all prevent it. "Open annotation" next to the pen loads a `.hexannotation` package.
+Actions that post, send, delete or pay ask for your yes first; no answer cancels them. When Kite cannot
+tell what a target is, it counts down for five seconds unless cancelled. Cancel, Stop, the stop hotkey
+and `kite stop` all prevent it. "Open annotation" next to the pen loads a `.hexannotation` package.
 
 Kite remembers your last six requests for 15 minutes, so "now pause it" works. Nothing of that is saved.
 
