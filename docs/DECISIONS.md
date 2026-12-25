@@ -177,3 +177,21 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: The owner works with Kite folded and saw only their own transcription.
 - **Cost**: An answer covers part of the app for 8 seconds plus a second per 15 characters. Clicks pass through its text, except in an answer long enough to scroll.
 - **Rejected alternatives**: Desktop notifications, which would end up in the pictures sent to the model; opening the bar for each answer.
+
+### 2026-12-25: Resolve targets before acting; judge risk as harmless, unknown or risky
+
+- **Choice**: Every acting step resolves its landing first through one shared `Landing` value (`landing::point` over a settled AT-SPI hit test) used by the gate, history and trace. `Risk` is `Harmless` (runs), `Unknown` (5s Cancel-only countdown) or `Risky` (explicit Allow / Don't run, 60s timeout, silence is no, answers within 1s ignored). Any dialog button that is not a back-out label is `Risky`. When a covering element is not `Risky`, an aimed element behind it becomes `Landing::Unknown` rather than harmless. `Permit<T>` remains sealed behind `Cleared`.
+- **Why**: Checking only keywords on the model's target missed what actually sits under the pointer, and a two-way safe/unsafe bit forced every uncertain target into either auto-run or the destructive flow. A countdown without a "Run Now" lets the user abort an unknown action without pretending it was approved; requiring a deliberate yes for risky actions (and rejecting too-soon answers meant for the previous screen) closes accidental clicks.
+- **Rejected alternatives**: A binary destructive flag; clearing an occluded target as harmless; letting the HUD approve or shorten a countdown (removed); treating unknown targets as risky, which would train the user to click Allow on every uncertain click.
+
+### 2026-12-25: AT-SPI hit testing settles on two agreeing answers
+
+- **Choice**: Add `hit()` using `GetAccessibleAtPoint` and discard the first answer until two consecutive answers agree (bounded to 6 tries); read action names with `GetName(i)`; pass through `VISIBLE` non-`SHOWING` zero-area containers while preserving dialog/alert/chooser roles and never documents. On non-Hyprland wlroots sessions `covered()` returns `Unavailable`, so covering checks degrade to `Unknown`.
+- **Why**: Chromium answers hit tests from the last painted frame and only then updates, so trusting one reply can name the wrong control. Zero-area containers with no `SHOWING` state are common in dialog stacks, but documents bypassing the walk would hide the whole page. A missing covering check must fail to `Unknown`, not `Harmless`.
+- **Rejected alternatives**: Taking the first hit-test answer; calling `GetActions` for names; dropping all zero-area nodes.
+
+### 2026-12-25: Relax physical takeover only during an open risky question
+
+- **Choice**: During `Ask::Yes`, `begin_question`/`end_question` suspend single-input physical takeover (double-Escape and the stop file stay live, and `SYN_DROPPED` during pointer movement does not cancel the question); the hook re-arms before the final re-check and fresh observation, refusing `Stale(Stale::Landing)` if the landing changed. `Guarded` forwards the hooks so the overlay switch still sees Stop/Cancel. The keyboard remains released throughout a run, and the per-run `AnswerBox` is created in `Kite::begin` and cleared on `ApprovalAsked`.
+- **Why**: A user reaching for the Allow button with the mouse would otherwise trip Drive's "any input stops" rule and cancel the very question they are answering, while leaving takeover off after the answer would defeat the stop guarantee. A stale landing must be refused because the screen may have changed while the question was open.
+- **Rejected alternatives**: Disabling input takeover for the whole run; keeping physical input stopping during questions; trusting the pre-question landing.
