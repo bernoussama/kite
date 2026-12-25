@@ -214,3 +214,27 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Add `HotkeyConfig::allow` (default `Super+Alt+Y`), bound only while a risky `Ask::Yes` question is open and shown as `Allow (Super+Alt+Y)` via `UiState::allow_key`/`OverlayController::allow_key`. It obeys the same 1s `TOO_SOON` guard and ignores a late `HotkeyEvent::Bound` after the prompt closed; the HUD button remains the fallback.
 - **Why**: Lets keyboard users answer a risky question without moving the pointer, which under focus-follows-mouse can change focus; keeping it bound only during the prompt avoids an always-on approval key.
 - **Rejected alternatives**: Permanently binding the Allow chord; letting the hotkey bypass `TOO_SOON`; binding plain Enter as Allow.
+
+### 2026-12-25: Action schemas, units and mode prompts come from Rust types
+
+- **Choice**: Put bounded unit newtypes in `crates/core/src/action.rs`: `ClickCount` (`1..=3`), `ScrollNotches` (`-25..=25` mouse-wheel notches, not pixels) and `WaitMs` (`0..=30_000` ms), alongside `NormPt` (`0.0..=1.0`) in `crates/core/src/coords.rs`. Generate inline Draft-07 JSON schemas from these types with `schemars` (`meta_schema: None`, `inline_subschemas: true`, `additionalProperties: false`, zero `$defs`/`$ref`). The same types drive mode-filtered schemas via `action_schema_for(mode)`, action lists via `action_names(mode)` and prompt unit notes via `action_units_note()`, replacing the hand-written schema in `crates/brain/src/protocol.rs`.
+- **Why**: One source of truth keeps models' prompts, tool schemas and serde validation from drifting apart; typed bounds reject out-of-range values before an action reaches the safety gate.
+- **Rejected alternatives**: Keeping a hand-maintained schema in the brain crate; leaving counts and scroll as unbounded integers; emitting `$ref`/`$defs` schemas that some providers reject.
+
+### 2026-12-25: Unify `Click` across Drive and Background
+
+- **Choice**: Remove `AgentAction::AxInvoke` and use `Click` everywhere. In `Background` mode, a left single-click on `Target::AxId` resolves directly from `now.tree` in `landing::resolve`, skipping `capture.covered` and `accessibility.hit` so Background keeps working when another window covers the bound app, and emits `Op::Ax(AxOp::Invoke)`. Coordinate, right-button and multi-clicks remain refused with `Refusal::Mode(RunMode::Background)`.
+- **Why**: Models otherwise had to choose between two overlapping ways to activate a control; resolving Background clicks purely from the accessibility tree also avoids needing the app to be frontmost or unobscured.
+- **Rejected alternatives**: Keeping `AxInvoke` as a Background-only action; routing Background clicks through pixel capture or hit testing in the visible window; allowing coordinate or multi-clicks in Background.
+
+### 2026-12-25: Skip bare action strings and trace redacted raw replies on parse failure
+
+- **Choice**: Ignore bare non-JSON string items inside `"actions": [...]` (such as `"wait"`) instead of failing with `malformed action JSON: expected value at line 1 column 1`. On genuine parse failures, record a redacted raw reply, scrubbing `"text"` and `"value"` fields across valid, malformed and truncated JSON and capping the result at 2000 characters, under `"step": "raw_reply"` so `kite traces` error counts are not double-counted and typed text is never persisted.
+- **Why**: Models occasionally label an action with a bare string, and one stray item should not discard the rest of a valid reply; recording the raw reply under a distinct step preserves debuggability without double-counting errors or leaking secrets to traces.
+- **Rejected alternatives**: Failing the whole reply on a bare string; logging the unredacted reply; storing the raw reply as an ordinary error step (which would double-count errors in `kite traces`).
+
+### 2026-12-25: Flag off-screen controls and scroll at the visible intersection
+
+- **Choice**: Have `summarize_ax` tag off-screen controls as `offscreen` and partially visible ones as `partially_offscreen`. In `safety::locate_scroll` (`crates/core/src/safety.rs`), fall back to `bounds.intersect(display.rect).center()` so scrolling a tall, partially visible node lands on-screen.
+- **Why**: The model needs to know when it must scroll a control into view, and centering on a tall node's full bounds can put the scroll point outside the display where it does nothing.
+- **Rejected alternatives**: Omitting off-screen nodes from summaries; leaving visibility unlabelled; scrolling at the full bounds center even when clipped by the display.
