@@ -763,21 +763,75 @@ fn enter(on: &Landing, line: &str) -> Risk {
     unsure("Enter may send")
 }
 
+/// Split text into lowercase, accent- and ligature-folded alphanumeric tokens.
+/// Combining marks (NFD accents such as `e\u{0301}`) are dropped without splitting words.
+fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '\u{0300}'..='\u{036F}') {
+            continue;
+        }
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            match lower {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => cur.push('a'),
+                'ç' => cur.push('c'),
+                'è' | 'é' | 'ê' | 'ë' => cur.push('e'),
+                'ì' | 'í' | 'î' | 'ï' => cur.push('i'),
+                'ñ' => cur.push('n'),
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' => cur.push('o'),
+                'ù' | 'ú' | 'û' | 'ü' => cur.push('u'),
+                'ý' | 'ÿ' => cur.push('y'),
+                'œ' => cur.push_str("oe"),
+                'æ' => cur.push_str("ae"),
+                other => cur.push(other),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Fields where Enter commonly posts or sends a message right away.
 fn is_sending_field(name: &str) -> bool {
-    const WORDS: [&str; 12] = [
-        "message", "messages", "chat", "compose", "mail", "dm", "dms", "say", "whisper", "caption",
-        "feedback", "review",
+    const WORDS: &[&str] = &[
+        "message",
+        "messages",
+        "chat",
+        "compose",
+        "mail",
+        "dm",
+        "dms",
+        "say",
+        "whisper",
+        "caption",
+        "feedback",
+        "review",
+        "courriel",
+        "courriels",
+        "messagerie",
+        "discussion",
+        "discuter",
+        "rediger",
+        "commentaire",
+        "commentaires",
+        "avis",
+        "legende",
     ];
-    if find_word(name, &WORDS).is_some() {
+    let toks = tokens(name);
+    if find_word(&toks, WORDS).is_some() {
         return true;
     }
-    let lower = name.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    tokens.windows(2).any(|w| {
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    refs.windows(2).any(|w| {
         matches!(
             w,
             ["new", "email"]
@@ -785,22 +839,48 @@ fn is_sending_field(name: &str) -> bool {
                 | ["write", "to"]
                 | ["reply", "to"]
                 | ["whats", "happening"]
+                | ["ecrire", "a"]
+                | ["repondre", "a"]
+                | ["nouveau", "courriel"]
+                | ["nouveau", "mail"]
         )
-    }) || tokens
-        .windows(3)
-        .any(|w| matches!(w, ["what", "s", "happening"] | ["what", "is", "happening"]))
+    }) || refs.windows(3).any(|w| {
+        matches!(
+            w,
+            ["what", "s", "happening"] | ["what", "is", "happening"] | ["quoi", "de", "neuf"]
+        )
+    })
 }
 
 /// A field that only looks something up or goes there.
 fn is_search(name: &str) -> bool {
     // "Address" alone is part of a form.
-    find_word(name, &["search", "find", "filter"]).is_some()
-        || name.to_lowercase().contains("address bar")
+    let toks = tokens(name);
+    if find_word(
+        &toks,
+        &[
+            "search",
+            "find",
+            "filter",
+            "rechercher",
+            "recherche",
+            "chercher",
+            "filtrer",
+            "filtre",
+        ],
+    )
+    .is_some()
+    {
+        return true;
+    }
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    refs.windows(2).any(|w| w == ["address", "bar"])
+        || refs.windows(3).any(|w| w == ["barre", "d", "adresse"])
 }
 
 /// The whole label of a dialog button that leaves everything as it was.
 pub(crate) fn backs_out(label: &str) -> bool {
-    const LABELS: [&str; 14] = [
+    const LABELS: &[&str] = &[
         "cancel",
         "close",
         "back",
@@ -815,26 +895,51 @@ pub(crate) fn backs_out(label: &str) -> bool {
         "continue editing",
         "stay",
         "don t",
+        "annuler",
+        "fermer",
+        "retour",
+        "revenir",
+        "ignorer",
+        "non",
+        "non merci",
+        "pas maintenant",
+        "plus tard",
+        "peut etre plus tard",
+        "continuer a modifier",
+        "continuer l edition",
+        "rester",
     ];
-    let words: Vec<String> = label
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    LABELS.contains(&words.join(" ").as_str())
+    LABELS.contains(&tokens(label).join(" ").as_str())
 }
 
-fn find_word(text: &str, words: &[&'static str]) -> Option<&'static str> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .find_map(|word| words.iter().find(|w| word.eq_ignore_ascii_case(w)).copied())
+fn find_word(toks: &[String], words: &[&'static str]) -> Option<&'static str> {
+    toks.iter()
+        .find_map(|tok| words.iter().find(|w| tok == *w).copied())
 }
 
 /// A word that makes typed text a command or a decision.
 fn command_word(text: &str) -> Option<&'static str> {
+    let toks = tokens(text);
     find_word(
-        text,
+        &toks,
         &[
-            "delete", "remove", "send", "pay", "buy", "purchase", "submit", "rm", "sudo", "drop",
+            "delete",
+            "remove",
+            "send",
+            "pay",
+            "buy",
+            "purchase",
+            "submit",
+            "rm",
+            "sudo",
+            "drop",
+            "supprimer",
+            "effacer",
+            "envoyer",
+            "payer",
+            "acheter",
+            "soumettre",
+            "publier",
         ],
     )
 }
@@ -842,31 +947,43 @@ fn command_word(text: &str) -> Option<&'static str> {
 /// A word on something to press that says it posts, sends, deletes or pays.
 pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
     #[rustfmt::skip]
-    const WORDS: [&str; 74] = [
-        // Deletes or undoes.
+    const WORDS: &[&str] = &[
+        // Deletes or undoes (English).
         "delete", "remove", "erase", "trash", "bin", "recycle", "empty", "purge", "shred",
         "discard", "destroy", "wipe", "uninstall", "archive", "drop", "rm", "reset", "overwrite",
         "revoke", "deactivate", "suspend", "terminate", "reboot", "shutdown", "sudo",
-        // Others see it or it affects an account/access.
+        // Deletes or undoes (French).
+        "supprimer", "retirer", "enlever", "corbeille", "poubelle", "vider", "purger", "detruire",
+        "desinstaller", "archiver", "reinitialiser", "ecraser", "revoquer", "desactiver",
+        "suspendre", "terminer", "redemarrer", "eteindre", "arreter", "jeter", "abandonner",
+        "formater", "cloturer",
+        // Others see it or it affects an account/access (English).
         "send", "post", "publish", "reply", "repost", "retweet", "tweet", "comment", "share",
         "submit", "invite", "merge", "deploy", "unsubscribe", "subscribe", "unfollow", "ban",
         "block", "signout", "logout", "logoff", "disconnect", "unlink",
-        // Costs money or commits a plan/booking.
+        // Others see it or it affects an account/access (French).
+        "envoyer", "envoi", "publier", "repondre", "republier", "retweeter", "commenter",
+        "partager", "soumettre", "transmettre", "inviter", "fusionner", "deployer", "desabonner",
+        "desinscrire", "abonner", "inscrire", "bannir", "bloquer", "deconnecter", "deconnexion",
+        "dissocier", "expulser",
+        // Costs money or commits a plan/booking (English).
         "pay", "buy", "purchase", "checkout", "order", "book", "reserve", "rent", "hire",
         "enroll", "invest", "pledge", "tip", "refund", "charge", "spend", "redeem", "upgrade",
         "downgrade", "renew", "donate", "transfer", "withdraw", "bid",
-        // Whatever it is, this is the last step.
-        "confirm", "approve",
+        // Costs money or commits a plan/booking (French).
+        "payer", "paiement", "acheter", "achat", "commander", "commande", "reserver", "louer",
+        "embaucher", "recruter", "investir", "pourboire", "rembourser", "remboursement",
+        "facturer", "debiter", "depenser", "encaisser", "renouveler", "donner", "donation",
+        "transferer", "virement", "virer", "retrait", "encherir", "souscrire", "retrograder",
+        // Whatever it is, this is the last step (English & French).
+        "confirm", "approve", "confirmer", "approuver", "valider", "autoriser",
     ];
-    let lower = label.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    if let Some(word) = find_word(label, &WORDS) {
+    let toks = tokens(label);
+    if let Some(word) = find_word(&toks, WORDS) {
         return Some(word);
     }
-    if tokens.windows(2).any(|w| {
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    let phrase = refs.windows(2).any(|w| {
         matches!(
             w,
             ["check", "out"]
@@ -884,27 +1001,87 @@ pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
                 | ["report", "spam"]
                 | ["report", "abuse"]
                 | ["mark", "spam"]
+                | ["passer", "commande"]
+                | ["fermer", "compte"]
+                | ["cloturer", "compte"]
+                | ["fermer", "session"]
+                | ["signaler", "spam"]
+                | ["signaler", "abus"]
+                | ["poster", "un"]
+                | ["poster", "le"]
+                | ["poster", "la"]
+                | ["poster", "ce"]
+                | ["poster", "votre"]
+                | ["regler", "facture"]
+                | ["regler", "commande"]
         )
-    }) {
+    }) || refs.windows(3).any(|w| {
+        matches!(
+            w,
+            ["faire", "un", "don"]
+                | ["passer", "la", "commande"]
+                | ["mettre", "a", "niveau"]
+                | ["remise", "a", "zero"]
+                | ["fermer", "le", "compte"]
+                | ["cloturer", "le", "compte"]
+                | ["changer", "de", "compte"]
+                | ["fin", "de", "session"]
+                | ["fermer", "la", "session"]
+                | ["mettre", "hors", "tension"]
+                | ["signaler", "comme", "spam"]
+                | ["signaler", "un", "abus"]
+                | ["marquer", "comme", "spam"]
+                | ["ne", "plus", "suivre"]
+                | ["regler", "la", "facture"]
+                | ["regler", "la", "commande"]
+                | ["changer", "de", "forfait"]
+                | ["changer", "d", "offre"]
+        )
+    }) || refs.windows(4).any(|w| {
+        matches!(
+            w,
+            ["passer", "a", "la", "caisse"]
+                | ["aller", "a", "la", "caisse"]
+                | ["mettre", "a", "la", "corbeille"]
+                | ["mettre", "a", "la", "poubelle"]
+        )
+    });
+    if phrase {
         return Some("phrase");
     }
-    // "Clear" is risky except when clearing an input/filter ("Clear search", "Clear filter").
+    // "Clear" / "Effacer" is risky except when clearing an input/filter ("Clear search",
+    // "Effacer la recherche").
     let safe_clear_targets = [
         "search",
         "filter",
+        "filters",
         "query",
         "input",
         "field",
         "selection",
         "text",
+        "recherche",
+        "filtre",
+        "filtres",
+        "requete",
+        "saisie",
+        "champ",
+        "texte",
     ];
-    let risky_clear = tokens.iter().enumerate().any(|(i, w)| {
-        *w == "clear"
-            && !tokens
-                .get(i + 1)
-                .is_some_and(|next| safe_clear_targets.contains(next))
-    });
-    risky_clear.then_some("clear")
+    let articles = ["le", "la", "l", "les"];
+    refs.iter().enumerate().find_map(|(i, w)| {
+        let word = match *w {
+            "clear" => "clear",
+            "effacer" => "effacer",
+            _ => return None,
+        };
+        let next = refs.get(i + 1).copied();
+        let target = match next {
+            Some(art) if articles.contains(&art) => refs.get(i + 2).copied(),
+            other => other,
+        };
+        (!target.is_some_and(|t| safe_clear_targets.contains(&t))).then_some(word)
+    })
 }
 
 const NEWLINES: [char; 2] = ['\n', '\r'];
@@ -1973,5 +2150,554 @@ mod tests {
             world.judge(&mut SafetyGate::drive(), &off),
             Verdict::Refuse(Refusal::Stale(Stale::OffDisplay))
         );
+    }
+
+    #[test]
+    fn french_risky_words_accents_and_english_false_positives() {
+        let spot = |role: &str, name: &str, kind, dialog| {
+            Landing::On(Spot {
+                id: Some("a1".into()),
+                kind,
+                role: role.into(),
+                name: name.into(),
+                dialog,
+                secret: false,
+            })
+        };
+        let yes = Some(Ask::Yes);
+        let cases: &[(&str, AgentAction, Landing, Option<Ask>)] = &[
+            // Deletes / undoes (NFC, uppercase, unaccented, NFD).
+            (
+                "Supprimer",
+                click("a1"),
+                spot("button", "Supprimer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "SUPPRIMER",
+                click("a1"),
+                spot("button", "SUPPRIMER", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Écraser",
+                click("a1"),
+                spot("button", "Écraser", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Ecraser",
+                click("a1"),
+                spot("button", "Ecraser", Kind::Button, false),
+                yes,
+            ),
+            (
+                "E\u{0301}craser",
+                click("a1"),
+                spot("button", "E\u{0301}craser", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Détruire",
+                click("a1"),
+                spot("button", "Détruire", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Vider la corbeille",
+                click("a1"),
+                spot("menu item", "Vider la corbeille", Kind::Control, false),
+                yes,
+            ),
+            (
+                "Effacer",
+                click("a1"),
+                spot("button", "Effacer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Effacer tout",
+                click("a1"),
+                spot("button", "Effacer tout", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Effacer l'historique",
+                click("a1"),
+                spot("button", "Effacer l'historique", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Réinitialiser",
+                click("a1"),
+                spot("button", "Réinitialiser", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Désinstaller",
+                click("a1"),
+                spot("button", "Désinstaller", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Révoquer",
+                click("a1"),
+                spot("button", "Révoquer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Redémarrer",
+                click("a1"),
+                spot("button", "Redémarrer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Éteindre",
+                click("a1"),
+                spot("button", "Éteindre", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Abandonner les modifications",
+                click("a1"),
+                spot(
+                    "button",
+                    "Abandonner les modifications",
+                    Kind::Button,
+                    false,
+                ),
+                yes,
+            ),
+            // Others see it / account / access.
+            (
+                "Envoyer",
+                click("a1"),
+                spot("button", "Envoyer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "ENVOYER",
+                click("a1"),
+                spot("button", "ENVOYER", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Publier",
+                click("a1"),
+                spot("button", "Publier", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Répondre",
+                click("a1"),
+                spot("button", "Répondre", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Repondre",
+                click("a1"),
+                spot("button", "Repondre", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Re\u{0301}pondre",
+                click("a1"),
+                spot("button", "Re\u{0301}pondre", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Partager",
+                click("a1"),
+                spot("button", "Partager", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Commenter",
+                click("a1"),
+                spot("button", "Commenter", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Soumettre",
+                click("a1"),
+                spot("button", "Soumettre", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Fusionner",
+                click("a1"),
+                spot("button", "Fusionner", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Déployer",
+                click("a1"),
+                spot("button", "Déployer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "S'abonner",
+                click("a1"),
+                spot("button", "S'abonner", Kind::Button, false),
+                yes,
+            ),
+            (
+                "S’abonner",
+                click("a1"),
+                spot("button", "S’abonner", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Se désabonner",
+                click("a1"),
+                spot("button", "Se désabonner", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Se déconnecter",
+                click("a1"),
+                spot("menu item", "Se déconnecter", Kind::Control, false),
+                yes,
+            ),
+            (
+                "DÉCONNEXION",
+                click("a1"),
+                spot("menu item", "DÉCONNEXION", Kind::Control, false),
+                yes,
+            ),
+            (
+                "De\u{0301}connexion",
+                click("a1"),
+                spot("menu item", "De\u{0301}connexion", Kind::Control, false),
+                yes,
+            ),
+            (
+                "Fermer le compte",
+                click("a1"),
+                spot("button", "Fermer le compte", Kind::Button, true),
+                yes,
+            ),
+            (
+                "Signaler comme spam",
+                click("a1"),
+                spot("menu item", "Signaler comme spam", Kind::Control, false),
+                yes,
+            ),
+            (
+                "Poster un commentaire",
+                click("a1"),
+                spot("button", "Poster un commentaire", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Ne plus suivre",
+                click("a1"),
+                spot("button", "Ne plus suivre", Kind::Button, false),
+                yes,
+            ),
+            // Costs money / booking / plan.
+            (
+                "Payer",
+                click("a1"),
+                spot("button", "Payer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Procéder au paiement",
+                click("a1"),
+                spot("button", "Procéder au paiement", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Acheter",
+                click("a1"),
+                spot("button", "Acheter", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Finaliser l'achat",
+                click("a1"),
+                spot("button", "Finaliser l'achat", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Passer à la caisse",
+                click("a1"),
+                spot("button", "Passer à la caisse", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Commander",
+                click("a1"),
+                spot("button", "Commander", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Passer commande",
+                click("a1"),
+                spot("button", "Passer commande", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Réserver",
+                click("a1"),
+                spot("button", "Réserver", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Louer",
+                click("a1"),
+                spot("button", "Louer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Rembourser",
+                click("a1"),
+                spot("button", "Rembourser", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Débiter",
+                click("a1"),
+                spot("button", "Débiter", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Mettre à niveau",
+                click("a1"),
+                spot("button", "Mettre à niveau", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Rétrograder",
+                click("a1"),
+                spot("button", "Rétrograder", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Renouveler",
+                click("a1"),
+                spot("button", "Renouveler", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Faire un don",
+                click("a1"),
+                spot("button", "Faire un don", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Transférer",
+                click("a1"),
+                spot("button", "Transférer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Virement",
+                click("a1"),
+                spot("button", "Virement", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Enchérir",
+                click("a1"),
+                spot("button", "Enchérir", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Régler la facture",
+                click("a1"),
+                spot("button", "Régler la facture", Kind::Button, false),
+                yes,
+            ),
+            // Final step.
+            (
+                "Confirmer",
+                click("a1"),
+                spot("button", "Confirmer", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Approuver",
+                click("a1"),
+                spot("button", "Approuver", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Valider",
+                click("a1"),
+                spot("button", "Valider", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Autoriser",
+                click("a1"),
+                spot("button", "Autoriser", Kind::Button, false),
+                yes,
+            ),
+            // French sending fields vs search fields on Enter/newline.
+            (
+                "Nouveau courriel",
+                chord(&[], "Return"),
+                spot("entry", "Nouveau courriel", Kind::Field, false),
+                yes,
+            ),
+            (
+                "Écrire à Marie",
+                chord(&[], "Return"),
+                spot("entry", "Écrire à Marie", Kind::Field, false),
+                yes,
+            ),
+            (
+                "Quoi de neuf ?",
+                typed("salut\n"),
+                spot("entry", "Quoi de neuf ?", Kind::Field, false),
+                yes,
+            ),
+            (
+                "Message #général",
+                chord(&[], "Return"),
+                spot("entry", "Message #général", Kind::Field, false),
+                yes,
+            ),
+            (
+                "Rechercher dans les messages",
+                chord(&[], "Return"),
+                spot("entry", "Rechercher dans les messages", Kind::Field, false),
+                None,
+            ),
+            // French dialog back-out buttons.
+            (
+                "Annuler",
+                click("a1"),
+                spot("button", "Annuler", Kind::Button, true),
+                None,
+            ),
+            (
+                "Fermer",
+                click("a1"),
+                spot("button", "Fermer", Kind::Button, true),
+                None,
+            ),
+            (
+                "Peut-être plus tard",
+                click("a1"),
+                spot("button", "Peut-être plus tard", Kind::Button, true),
+                None,
+            ),
+            // Guarded Effacer / Clear.
+            (
+                "Effacer la recherche",
+                click("a1"),
+                spot("button", "Effacer la recherche", Kind::Button, false),
+                None,
+            ),
+            (
+                "Effacer le filtre",
+                click("a1"),
+                spot("button", "Effacer le filtre", Kind::Button, false),
+                None,
+            ),
+            (
+                "Effacer les filtres",
+                click("a1"),
+                spot("button", "Effacer les filtres", Kind::Button, false),
+                None,
+            ),
+            (
+                "Clear filters",
+                click("a1"),
+                spot("button", "Clear filters", Kind::Button, false),
+                None,
+            ),
+            // Harmless English and French labels that must not false-positive.
+            (
+                "Don't save",
+                click("a1"),
+                spot("button", "Don't save", Kind::Button, false),
+                None,
+            ),
+            (
+                "Don Smith",
+                click("a1"),
+                spot("link", "Don Smith", Kind::Control, false),
+                None,
+            ),
+            (
+                "Movie poster",
+                click("a1"),
+                spot("link", "Movie poster", Kind::Control, false),
+                None,
+            ),
+            (
+                "Poster",
+                click("a1"),
+                spot("link", "Poster", Kind::Control, false),
+                None,
+            ),
+            (
+                "Noise suppression",
+                click("a1"),
+                spot("button", "Noise suppression", Kind::Button, false),
+                None,
+            ),
+            (
+                "Audio tweeter",
+                click("a1"),
+                spot("link", "Audio tweeter", Kind::Control, false),
+                None,
+            ),
+            (
+                "Essential oil diffuser",
+                click("a1"),
+                spot("link", "Essential oil diffuser", Kind::Control, false),
+                None,
+            ),
+            (
+                "Video player",
+                click("a1"),
+                spot("button", "Video player", Kind::Button, false),
+                None,
+            ),
+            (
+                "View invoice",
+                click("a1"),
+                spot("link", "View invoice", Kind::Control, false),
+                None,
+            ),
+            (
+                "Shark fin",
+                click("a1"),
+                spot("link", "Shark fin", Kind::Control, false),
+                None,
+            ),
+            (
+                "Retire later",
+                click("a1"),
+                spot("link", "Retire later", Kind::Control, false),
+                None,
+            ),
+            (
+                "Régler le volume",
+                click("a1"),
+                spot("button", "Régler le volume", Kind::Button, false),
+                None,
+            ),
+            // French command word in typed text + Enter.
+            (
+                "supprimer fichier\\n",
+                typed("supprimer fichier\n"),
+                spot("entry", "Note", Kind::Field, false),
+                yes,
+            ),
+        ];
+        for (label, action, landing, expected) in cases {
+            let gate = SafetyGate::drive();
+            let got = gate
+                .risk(action, std::slice::from_ref(landing))
+                .question()
+                .map(|(ask, _)| ask);
+            assert_eq!(got, *expected, "{label}");
+        }
     }
 }
