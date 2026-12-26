@@ -214,3 +214,9 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Add `HotkeyConfig::allow` (default `Super+Alt+Y`), bound only while a risky `Ask::Yes` question is open and shown as `Allow (Super+Alt+Y)` via `UiState::allow_key`/`OverlayController::allow_key`. It obeys the same 1s `TOO_SOON` guard and ignores a late `HotkeyEvent::Bound` after the prompt closed; the HUD button remains the fallback.
 - **Why**: Lets keyboard users answer a risky question without moving the pointer, which under focus-follows-mouse can change focus; keeping it bound only during the prompt avoids an always-on approval key.
 - **Rejected alternatives**: Permanently binding the Allow chord; letting the hotkey bypass `TOO_SOON`; binding plain Enter as Allow.
+
+### 2026-12-26: French risky words with accent-folded token matching
+
+- **Choice**: Add French risky words and 2–4 word phrases to `crates/core/src/safety.rs`, with dependency-free `tokens()` folding (lowercase, NFC/NFD combining-mark removal, `œ`→`oe`, `æ`→`ae`) reused by `risky_word`, `is_sending_field`, `is_search`, `backs_out` and `command_word`. `effacer`/`clear` is risky except when clearing a search/filter/query/input/text target. Ambiguous French words (`poster`, `tweeter`) stay out of the unqualified single-word list so English labels such as `"Movie poster"` and `"Audio tweeter"` stay harmless, while matching as whole labels (`"Poster"`, `"Tweeter"`) or French phrases (`"Poster maintenant"`, `"J'achète"`, `"Je confirme"`, etc.).
+- **Why**: French labels, accents (NFC, NFD, uppercase, ligatures) and conjugated button text must trigger the same explicit approval as English ones without adding a Unicode dependency or flagging harmless English labels.
+- **Rejected alternatives**: Adding a Unicode normalization crate; normalizing input only at call sites; putting `"poster"` or `"tweeter"` in the unqualified single-word list.
