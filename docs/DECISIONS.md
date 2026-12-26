@@ -238,3 +238,9 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Have `summarize_ax` tag off-screen controls as `offscreen` and partially visible ones as `partially_offscreen`. In `safety::locate_scroll` (`crates/core/src/safety.rs`), fall back to `bounds.intersect(display.rect).center()` so scrolling a tall, partially visible node lands on-screen.
 - **Why**: The model needs to know when it must scroll a control into view, and centering on a tall node's full bounds can put the scroll point outside the display where it does nothing.
 - **Rejected alternatives**: Omitting off-screen nodes from summaries; leaving visibility unlabelled; scrolling at the full bounds center even when clipped by the display.
+
+### 2026-12-26: French risky words with accent-folded token matching
+
+- **Choice**: Add French risky words and 2–4 word phrases to `crates/core/src/safety.rs`, with dependency-free `tokens()` folding (lowercase, NFC/NFD combining-mark removal, `œ`→`oe`, `æ`→`ae`) reused by `risky_word`, `is_sending_field`, `is_search`, `backs_out` and `command_word`. `effacer`/`clear` is risky except when clearing a search/filter/query/input/text target. Ambiguous French words (`poster`, `tweeter`) stay out of the unqualified single-word list so English labels such as `"Movie poster"` and `"Audio tweeter"` stay harmless, while matching as whole labels (`"Poster"`, `"Tweeter"`) or French phrases (`"Poster maintenant"`, `"J'achète"`, `"Je confirme"`, etc.).
+- **Why**: French labels, accents (NFC, NFD, uppercase, ligatures) and conjugated button text must trigger the same explicit approval as English ones without adding a Unicode dependency or flagging harmless English labels.
+- **Rejected alternatives**: Adding a Unicode normalization crate; normalizing input only at call sites; putting `"poster"` or `"tweeter"` in the unqualified single-word list.
