@@ -983,6 +983,11 @@ pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
         return Some(word);
     }
     let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["poster"] => return Some("poster"),
+        ["tweeter"] => return Some("tweeter"),
+        _ => {}
+    }
     let phrase = refs.windows(2).any(|w| {
         matches!(
             w,
@@ -1012,6 +1017,30 @@ pub(crate) fn risky_word(label: &str) -> Option<&'static str> {
                 | ["poster", "la"]
                 | ["poster", "ce"]
                 | ["poster", "votre"]
+                | ["poster", "maintenant"]
+                | ["poster", "une"]
+                | ["poster", "les"]
+                | ["poster", "cette"]
+                | ["poster", "vos"]
+                | ["poster", "des"]
+                | ["tweeter", "maintenant"]
+                | ["tweeter", "un"]
+                | ["tweeter", "une"]
+                | ["tweeter", "le"]
+                | ["tweeter", "la"]
+                | ["tweeter", "ce"]
+                | ["tweeter", "cette"]
+                | ["tweeter", "votre"]
+                | ["j", "achete"]
+                | ["je", "confirme"]
+                | ["je", "valide"]
+                | ["je", "paie"]
+                | ["je", "paye"]
+                | ["j", "envoie"]
+                | ["je", "publie"]
+                | ["je", "supprime"]
+                | ["je", "poste"]
+                | ["j", "approuve"]
                 | ["regler", "facture"]
                 | ["regler", "commande"]
         )
@@ -2610,6 +2639,79 @@ mod tests {
                 spot("button", "Clear filters", Kind::Button, false),
                 None,
             ),
+            // Whole-label and conjugated French phrases.
+            (
+                "Poster button",
+                click("a1"),
+                spot("button", "Poster", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Poster link",
+                click("a1"),
+                spot("link", "Poster", Kind::Control, false),
+                yes,
+            ),
+            (
+                "Tweeter",
+                click("a1"),
+                spot("button", "Tweeter", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Poster maintenant",
+                click("a1"),
+                spot("button", "Poster maintenant", Kind::Button, false),
+                yes,
+            ),
+            (
+                "J'achète",
+                click("a1"),
+                spot("button", "J'achète", Kind::Button, false),
+                yes,
+            ),
+            (
+                "J\u{2019}achète",
+                click("a1"),
+                spot("button", "J\u{2019}achète", Kind::Button, false),
+                yes,
+            ),
+            (
+                "J'achete",
+                click("a1"),
+                spot("button", "J'achete", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Je confirme",
+                click("a1"),
+                spot("button", "Je confirme", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Je confirme ma commande",
+                click("a1"),
+                spot("button", "Je confirme ma commande", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Je valide",
+                click("a1"),
+                spot("button", "Je valide", Kind::Button, false),
+                yes,
+            ),
+            (
+                "J'envoie",
+                click("a1"),
+                spot("button", "J'envoie", Kind::Button, false),
+                yes,
+            ),
+            (
+                "Je paie",
+                click("a1"),
+                spot("button", "Je paie", Kind::Button, false),
+                yes,
+            ),
             // Harmless English and French labels that must not false-positive.
             (
                 "Don't save",
@@ -2630,9 +2732,15 @@ mod tests {
                 None,
             ),
             (
-                "Poster",
+                "Poster board",
                 click("a1"),
-                spot("link", "Poster", Kind::Control, false),
+                spot("link", "Poster board", Kind::Control, false),
+                None,
+            ),
+            (
+                "Poster (L)",
+                click("a1"),
+                spot("link", "Poster (L)", Kind::Control, false),
                 None,
             ),
             (
