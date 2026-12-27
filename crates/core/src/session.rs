@@ -3,6 +3,7 @@
 
 use crate::action::{AgentAction, OverlayCmd, RunMode};
 use crate::coords::DisplayRect;
+use crate::desktop;
 use crate::landing::{self, Landing};
 use crate::os::{Platform, PlatformError, Result, WindowQuery};
 use crate::safety::{Allowed, Answer, Ask, GateContext, Refusal, SafetyGate, Ticket, Verdict};
@@ -18,6 +19,8 @@ const OBSERVE_ATTEMPTS: usize = 3;
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Executed,
+    /// A desktop command ran, and this is what came of it.
+    Ran(String),
     Planned(String),
     /// For the overlay to render.
     Draw(Vec<OverlayCmd>),
@@ -215,13 +218,16 @@ impl Session {
         decide: impl FnOnce(&mut SafetyGate, &GateContext) -> Verdict,
     ) -> Result<Outcome> {
         let mut now = self.observe()?;
-        let reaches_window = !matches!(
-            action,
+        let reaches_window = match action {
             AgentAction::SwitchWindow { .. }
-                | AgentAction::GuideDraw { .. }
-                | AgentAction::Wait { .. }
-                | AgentAction::Done { .. }
-        );
+            | AgentAction::GuideDraw { .. }
+            | AgentAction::Wait { .. }
+            | AgentAction::Done { .. } => false,
+            AgentAction::Run { command } => {
+                desktop::parse(command).is_some_and(|p| p.command.on_focused_window())
+            }
+            _ => true,
+        };
         if reaches_window
             && let Some(window) = &now.window
             && self.platform.capture.runs_kite(window)
@@ -268,6 +274,10 @@ impl Session {
                     .perform(permit, window.process)?;
             }
             Allowed::Window(permit) => self.platform.capture.switch_to(permit)?,
+            Allowed::Desktop(permit) => {
+                let stop = self.platform.stop.as_mut();
+                return Ok(Outcome::Ran(self.platform.capture.run(permit, stop)?));
+            }
             Allowed::Overlay(commands) => return Ok(Outcome::Draw(commands)),
             Allowed::Done(summary) => return Ok(Outcome::Done(summary)),
             Allowed::Wait(time) => {

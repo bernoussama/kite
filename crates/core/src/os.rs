@@ -3,6 +3,7 @@
 
 use crate::action::{Modifier, MouseButton};
 use crate::coords::{DisplayRect, GlobalPt};
+use crate::desktop::DesktopOp;
 use crate::safety::Permit;
 use crate::screen_graph::{AxTree, Frame, ProcessRef, WindowIdentity};
 use serde::Serialize;
@@ -63,6 +64,11 @@ pub trait ScreenCapture {
         Err(PlatformError::Unavailable(
             "switching windows is not supported here".into(),
         ))
+    }
+    /// Run an approved desktop command and say what came of it. A command that fails is
+    /// part of that report; an error ends the run.
+    fn run(&mut self, _permit: Permit<DesktopOp>, _stop: &mut dyn StopMonitor) -> Result<String> {
+        Ok("it failed: desktop commands are not supported here".into())
     }
 }
 

@@ -1,9 +1,12 @@
 //! Displays and windows from `hyprctl`, pixels from `grim`.
 
+mod run;
+
 use super::{atspi, wayland};
 use crate::tool;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
-use kite_core::os::{PlatformError, Result, ScreenCapture, WindowOp, WindowQuery};
+use kite_core::desktop::DesktopOp;
+use kite_core::os::{PlatformError, Result, ScreenCapture, StopMonitor, WindowOp, WindowQuery};
 use kite_core::safety::Permit;
 use kite_core::screen_graph::{Frame, WindowIdentity};
 use serde::Deserialize;
@@ -307,6 +310,13 @@ impl ScreenCapture for WaylandCapture {
         clients.retain(|c| c.mapped && !c.hidden && c.pid != i64::from(std::process::id()));
         clients.sort_by_key(|c| c.focus_order);
         Ok(clients.into_iter().filter_map(Client::identity).collect())
+    }
+
+    fn run(&mut self, permit: Permit<DesktopOp>, stop: &mut dyn StopMonitor) -> Result<String> {
+        if !self.hyprctl {
+            return Ok("it failed: not a Hyprland session".into());
+        }
+        run::run(permit.into_op(), stop)
     }
 
     fn switch_to(&mut self, permit: Permit<WindowOp>) -> Result<()> {

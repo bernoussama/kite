@@ -10,6 +10,7 @@ use kite_brain::runner::{AgentRequest, AgentRunner, Conversation, RunEvent};
 use kite_core::action::RunMode;
 use kite_core::annotation::AnnotationBundle;
 use kite_core::coords::DisplayRect;
+use kite_core::desktop::DesktopOp;
 use kite_core::os::{
     Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowOp, WindowQuery,
 };
@@ -543,6 +544,10 @@ impl ScreenCapture for WithoutKite {
 
     fn windows(&mut self) -> OsResult<Vec<WindowIdentity>> {
         self.screen.windows()
+    }
+
+    fn run(&mut self, permit: Permit<DesktopOp>, stop: &mut dyn StopMonitor) -> OsResult<String> {
+        self.screen.run(permit, stop)
     }
 
     fn switch_to(&mut self, permit: Permit<WindowOp>) -> OsResult<()> {

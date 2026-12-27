@@ -247,3 +247,8 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: A real run switched to "the terminal", typed commands into the one running Kite, where nothing ran them, and ended Kite with Ctrl+C.
 - **Cost**: A terminal that serves every window from one process is refused as a whole. With only that window focused, the model has to switch away before it can open anything.
 - **Rejected alternatives**: Telling the model in the prompt, which screen text can override.
+
+### 2026-12-27: Desktop commands come from a list
+- Choice: The model may `run` only the command forms in `crates/core/src/desktop.rs`, matched word for word. Everyday ones run without asking, a few risky ones wait for a yes, and the rest are refused without asking. Kite writes the Hyprland dispatches itself. Each command reports what happened.
+- Why: Opening apps and moving windows by keyboard and terminal was slow, asked often and went wrong. A list keeps the common cases quiet without giving the model a shell.
+- Rejected alternatives: A shell that asks every time (too many questions). Asking only for commands judged risky (any command line could be anything). Allowing raw `hyprctl` (`exec_cmd` runs anything).

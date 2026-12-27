@@ -160,6 +160,20 @@ pub fn actions_schema() -> Value {
         json!({
             "type": "object",
             "properties": {
+                "type": {"const": "run"},
+                "command": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "A listed desktop command, one word per item"
+                }
+            },
+            "required": ["type", "command"],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "properties": {
                 "type": {"const": "guide_draw"},
                 "commands": {"type": "array", "items": overlay}
             },
@@ -1002,6 +1016,7 @@ mod tests {
             "type_text",
             "key_chord",
             "switch_window",
+            "run",
             "guide_draw",
             "wait",
             "done",

@@ -100,6 +100,10 @@ pub enum AgentAction {
     SwitchWindow {
         window: String,
     },
+    /// A desktop command from the list in [`crate::desktop`], as a program and its words.
+    Run {
+        command: Vec<String>,
+    },
     GuideDraw {
         commands: Vec<OverlayCmd>,
     },

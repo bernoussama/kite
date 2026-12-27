@@ -5,6 +5,7 @@
 
 use crate::action::{AgentAction, Modifier, OverlayCmd, RunMode, Target};
 use crate::coords::{GlobalPt, norm_to_global};
+use crate::desktop::{self, DesktopOp};
 use crate::landing::{Kind, Landing, Spot};
 use crate::os::{AxOp, InputOp, StopChannel, WindowOp};
 use crate::screen_graph::{AxNode, ProcessRef, ScreenSnapshot, Stale, WindowIdentity};
@@ -116,6 +117,7 @@ pub enum Allowed {
     Input(Permit<InputOp>),
     Ax(Permit<AxOp>),
     Window(Permit<WindowOp>),
+    Desktop(Permit<DesktopOp>),
     Overlay(Vec<OverlayCmd>),
     Wait(Duration),
     Done(String),
@@ -227,6 +229,7 @@ enum Op {
     Input(InputOp),
     Ax(AxOp),
     Window(WindowOp),
+    Desktop(DesktopOp),
     Overlay(Vec<OverlayCmd>),
     Wait(Duration),
     Done(String),
@@ -356,6 +359,7 @@ impl SafetyGate {
             Op::Input(op) => Allowed::Input(Permit::new(op, &cleared)),
             Op::Ax(op) => Allowed::Ax(Permit::new(op, &cleared)),
             Op::Window(op) => Allowed::Window(Permit::new(op, &cleared)),
+            Op::Desktop(op) => Allowed::Desktop(Permit::new(op, &cleared)),
             Op::Overlay(commands) => Allowed::Overlay(commands),
             Op::Wait(time) => Allowed::Wait(time),
             Op::Done(summary) => Allowed::Done(summary),
@@ -395,6 +399,24 @@ impl SafetyGate {
             }
             Policy::Drive if ctx.armed.is_empty() => return Err(Refusal::NoStopChannel),
             Policy::Drive => {}
+        }
+
+        if let AgentAction::Run { command } = action {
+            let parsed = desktop::parse(command).ok_or_else(|| {
+                let line = command.join(" ");
+                Refusal::Invalid(format!("{line:?} is not on the list of commands"))
+            })?;
+            // Only what changes the focused window depends on which one that is.
+            let window = if parsed.command.on_focused_window() {
+                ctx.seen.check_window(ctx.now)?;
+                ctx.now.window.clone()
+            } else {
+                None
+            };
+            return Ok(Op::Desktop(DesktopOp {
+                command: parsed.command,
+                window,
+            }));
         }
 
         ctx.seen.check_window(ctx.now)?;
@@ -479,9 +501,10 @@ impl SafetyGate {
                     key: key.clone(),
                 })
             }
-            AgentAction::GuideDraw { .. } | AgentAction::Wait { .. } | AgentAction::Done { .. } => {
-                Err(wrong_mode())
-            }
+            AgentAction::Run { .. }
+            | AgentAction::GuideDraw { .. }
+            | AgentAction::Wait { .. }
+            | AgentAction::Done { .. } => Err(wrong_mode()),
         }
     }
 
@@ -600,6 +623,10 @@ impl SafetyGate {
                     }
                 }
             }
+            // What is not listed is refused by the checks, so it needs no question.
+            AgentAction::Run { command } => desktop::parse(command)
+                .and_then(|p| p.ask)
+                .map_or(harmless, |why| Risk::Risky(why.into())),
             AgentAction::Scroll { .. }
             | AgentAction::SwitchWindow { .. }
             | AgentAction::GuideDraw { .. }
@@ -652,6 +679,7 @@ impl SafetyGate {
                 format!("draw {} overlay item(s)", commands.len())
             }
             AgentAction::SwitchWindow { window } => format!("switch to window {window}"),
+            AgentAction::Run { command } => format!("run {}", command.join(" ")),
             AgentAction::Wait { ms } => format!("wait {ms} ms"),
             AgentAction::Done { summary } => format!("done: {summary}"),
         };

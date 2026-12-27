@@ -655,7 +655,7 @@ impl CliProvider {
         prompt.push_str(&observation_text(request));
         prompt.push_str(
             "\nRespond with ONLY one JSON object of the form {\"actions\":[...]} matching the emit_actions schema. \
-             Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, switch_window, guide_draw, wait, done. \
+             Valid action types are ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, switch_window, run, guide_draw, wait, done. \
              Reply with done, alone, once the observation shows that the request is fulfilled. No prose, no markdown fences.\n",
         );
         prompt.push_str("Action schema:\n");
