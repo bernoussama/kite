@@ -759,6 +759,7 @@ pub fn describe(action: &AgentAction) -> String {
         }
         AgentAction::GuideDraw { .. } => "Mark the screen".into(),
         AgentAction::SwitchWindow { .. } => "Switch window".into(),
+        AgentAction::Run { command } => format!("Run {}", command.join(" ")),
         AgentAction::Wait { ms } => format!("Wait {ms} ms"),
         AgentAction::Done { .. } => "Finish".into(),
     }

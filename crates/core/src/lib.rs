@@ -4,6 +4,7 @@
 pub mod action;
 pub mod annotation;
 pub mod coords;
+pub mod desktop;
 pub mod fakes;
 pub mod landing;
 pub mod os;

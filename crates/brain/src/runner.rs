@@ -9,6 +9,7 @@ use crate::provider::{HistoryTurn, LlmProvider, ProviderError, TurnRequest};
 use crate::trace::Trace;
 use kite_core::action::{AgentAction, OverlayCmd, RunMode, Target};
 use kite_core::annotation::Stroke;
+use kite_core::desktop;
 use kite_core::landing::Landing;
 use kite_core::os::{PlatformError, StopChannel};
 use kite_core::safety::{ANSWER_SECS, Answer, Ask, COUNTDOWN_SECS, Refusal};
@@ -366,11 +367,18 @@ impl AgentRunner {
                 let applied = apply_action(session, &seen, action, approval, on_event)?;
                 let described = describe_step(action, session.landings());
                 let done = match applied {
-                    Applied::Executed { guide, done } => {
+                    Applied::Executed {
+                        guide,
+                        done,
+                        report,
+                    } => {
                         tally.executed += 1;
                         unchecked |= acts(action);
                         if let Some(commands) = guide {
                             on_event(RunEvent::GuideDraw(commands));
+                        }
+                        if let Some(report) = report {
+                            feedback.push(format!("{described} reported: {report}"));
                         }
                         summaries.push(format!("executed {described}"));
                         done
@@ -465,6 +473,8 @@ enum Applied {
     Executed {
         guide: Option<Vec<OverlayCmd>>,
         done: Option<String>,
+        /// What a desktop command said.
+        report: Option<String>,
     },
     Planned {
         done: Option<String>,
@@ -515,6 +525,12 @@ fn resolve_outcome(
         Outcome::Executed => Ok(Applied::Executed {
             guide: None,
             done: None,
+            report: None,
+        }),
+        Outcome::Ran(report) => Ok(Applied::Executed {
+            guide: None,
+            done: None,
+            report: Some(report),
         }),
         Outcome::Planned(_) => Ok(Applied::Planned {
             done: match action {
@@ -525,10 +541,12 @@ fn resolve_outcome(
         Outcome::Draw(commands) => Ok(Applied::Executed {
             guide: Some(commands),
             done: None,
+            report: None,
         }),
         Outcome::Done(summary) => Ok(Applied::Executed {
             guide: None,
             done: Some(summary),
+            report: None,
         }),
         Outcome::NeedsConfirmation { reason, ticket } => {
             emit(match ticket.ask() {
@@ -620,11 +638,21 @@ fn base_instructions(mode: RunMode) -> String {
             "Mode: Drive. Pointer, keyboard and accessibility actions are allowed. What posts, sends, deletes or pays waits for the user to say yes. What cannot be told apart from that, such as a bare point on an unnamed control, waits out a 5 second countdown, so name the target by its ax_id."
         }
     };
+    let commands = match mode {
+        RunMode::Drive | RunMode::DryRun => format!(
+            "Use run, not the keyboard or a terminal, to open apps and to control windows, workspaces, sound, the screen and the look of the desktop. \
+             run takes one of these commands, one word per item, e.g. {{\"type\":\"run\",\"command\":[\"open\",\"firefox\",\"new-workspace\"]}}. \
+             Nothing else runs. It reports what happened, waiting for a new window where one is due.\n{}\n",
+            desktop::catalog()
+        ),
+        RunMode::Guide | RunMode::Background => String::new(),
+    };
     format!(
         "You are Kite, a desktop voice, text and ink agent.\n{mode_rule}\n\
          Reply only by calling the emit_actions tool with a JSON object {{\"actions\":[...]}}.\n\
-         Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, switch_window, guide_draw, wait, done.\n\
+         Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, switch_window, run, guide_draw, wait, done.\n\
          To use another open window, switch_window to it as the last step; its contents come with the next observation.\n\
+         {commands}\
          Targets are {{\"ax_id\":\"a12\"}} from the accessibility summary, or {{\"norm\":{{\"x\":0.0,\"y\":0.0}}}} (0..1 on the captured display), or global coordinates.\n\
          Prefer accessibility targets over coordinates.\n\
          Batches run in order, so send every step you are sure of together. A fresh observation follows each batch.\n\
@@ -669,6 +697,7 @@ fn describe_goal_action(action: &AgentAction) -> String {
         AgentAction::KeyChord { mods, key } => format!("key_chord({mods:?} + {key})"),
         AgentAction::GuideDraw { commands } => format!("guide_draw({} commands)", commands.len()),
         AgentAction::SwitchWindow { window } => format!("switch_window({window})"),
+        AgentAction::Run { command } => format!("run({})", command.join(" ")),
         AgentAction::Wait { ms } => format!("wait({ms}ms)"),
         AgentAction::Done { summary } => {
             let short: String = summary.chars().take(80).collect();

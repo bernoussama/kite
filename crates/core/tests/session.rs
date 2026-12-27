@@ -318,3 +318,36 @@ fn kite_keeps_its_hands_off_the_terminal_it_runs_in() {
     rig.screen.0.borrow_mut().others = vec![window()];
     assert_eq!(rig.session.observe().unwrap().others, Vec::new());
 }
+
+fn run(line: &str) -> AgentAction {
+    AgentAction::Run {
+        command: line.split(' ').map(Into::into).collect(),
+    }
+}
+
+#[test]
+fn listed_commands_run_and_only_risky_ones_wait_for_a_yes() {
+    let mut rig = rig(SafetyGate::drive());
+    // Opening an app is fine from Kite's own terminal; acting on that window is not.
+    rig.screen.0.borrow_mut().host = Some(window().address);
+    let seen = rig.session.observe().unwrap();
+    let outcome = rig
+        .session
+        .step(&run("open gimp new-workspace"), &seen)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Ran("done".into()));
+    let outcome = rig.session.step(&run("window close"), &seen).unwrap();
+    assert_eq!(outcome, Outcome::Refused(Refusal::OwnTerminal));
+
+    let outcome = rig
+        .session
+        .step(&run("omarchy-system shutdown"), &seen)
+        .unwrap();
+    assert!(matches!(outcome, Outcome::NeedsConfirmation { .. }));
+    let outcome = rig
+        .session
+        .step(&run("hyprctl dispatch exit"), &seen)
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Refused(Refusal::Invalid(_))));
+    assert_eq!(rig.screen.0.borrow().ran.len(), 1);
+}

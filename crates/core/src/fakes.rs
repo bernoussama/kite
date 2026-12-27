@@ -3,6 +3,7 @@
 //! its state.
 
 use crate::coords::{DisplayRect, GlobalPt, GlobalRect};
+use crate::desktop::DesktopOp;
 use crate::os::*;
 use crate::safety::Permit;
 use crate::screen_graph::*;
@@ -105,6 +106,8 @@ pub struct ScreenState {
     pub others: Vec<WindowIdentity>,
     /// The address of the terminal Kite was started from, if any.
     pub host: Option<String>,
+    /// The desktop commands that were run.
+    pub ran: Vec<DesktopOp>,
     pub frame: Frame,
 }
 
@@ -118,6 +121,7 @@ impl Default for FakeScreenCapture {
             window: Some(window()),
             restore_window: None,
             others: Vec::new(),
+            ran: Vec::new(),
             host: None,
             frame: blank_frame(),
         })))
@@ -151,6 +155,11 @@ impl ScreenCapture for FakeScreenCapture {
 
     fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
         Ok(self.0.borrow().others.clone())
+    }
+
+    fn run(&mut self, permit: Permit<DesktopOp>, _stop: &mut dyn StopMonitor) -> Result<String> {
+        self.0.borrow_mut().ran.push(permit.into_op());
+        Ok("done".into())
     }
 
     fn switch_to(&mut self, permit: Permit<WindowOp>) -> Result<()> {
