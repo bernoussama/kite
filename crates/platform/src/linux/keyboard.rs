@@ -80,6 +80,8 @@ fn named_key(name: &str) -> Option<u32> {
         "pagedown" | "next" => 109,
         "insert" => 110,
         "delete" => 111,
+        // Tapped alone, as for a launcher. `wtype` knows no key by these names.
+        "super" | "superl" | "meta" | "logo" | "win" => 125,
         _ => match name.strip_prefix('f')?.parse().ok()? {
             n @ 1..=10 => 58 + n,
             n @ 11..=12 => 76 + n,
@@ -218,6 +220,13 @@ delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn super_alone_is_a_key() {
+        for name in ["super", "Super", "Super_L", "Meta"] {
+            assert_eq!(chord_key(name), Some((125, false)), "{name}");
+        }
+    }
 
     #[test]
     fn keys_match_linux_input_codes() {
