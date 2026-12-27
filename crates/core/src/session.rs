@@ -14,6 +14,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// Between two hit tests. An app that answers late has drawn again by then.
 const ASK_AGAIN: Duration = Duration::from_millis(40);
 const OBSERVE_ATTEMPTS: usize = 3;
+/// The screen is settled once it has not changed for this long.
+const QUIET: Duration = Duration::from_millis(300);
+/// A video or a spinner never settles.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -55,18 +59,22 @@ impl Session {
         self
     }
 
+    /// The window this session acts on.
+    fn query(&self) -> WindowQuery {
+        self.gate
+            .bound_app()
+            .map_or(WindowQuery::Focused, WindowQuery::Of)
+    }
+
     /// Capture the display holding the target window, together with its tree. Retries
     /// if the window changes midway, so pixels and tree always describe one window.
     pub fn observe(&mut self) -> Result<ScreenSnapshot> {
-        let query = self
-            .gate
-            .bound_app()
-            .map_or(WindowQuery::Focused, WindowQuery::Of);
+        let query = self.query();
         for _ in 0..OBSERVE_ATTEMPTS {
             let displays = self.platform.capture.displays()?;
             let window = self.platform.capture.window(query)?;
             let display = pick_display(&displays, self.display.as_deref(), window.as_ref())
-                .ok_or_else(|| PlatformError::Unavailable("no display is connected".into()))?
+                .ok_or_else(no_display)?
                 .clone();
             // Tree first: its password bounds black out the frame, so it must not be
             // older than the pixels by more than one capture.
@@ -109,6 +117,29 @@ impl Session {
     /// Do nothing for a while, unless stopped.
     pub fn pause(&mut self, time: Duration) -> Result<(), Refusal> {
         self.sleep_until(Instant::now() + time)
+    }
+
+    /// Wait until the screen stands still, as after input, or give up after [`SETTLE_LIMIT`].
+    pub fn settle(&mut self) -> Result<()> {
+        // Not `observe`, which gives up on a window that is still changing.
+        let displays = self.platform.capture.displays()?;
+        let window = self.platform.capture.window(self.query())?;
+        let display = pick_display(&displays, self.display.as_deref(), window.as_ref())
+            .ok_or_else(no_display)?
+            .clone();
+        let end = Instant::now() + SETTLE_LIMIT;
+        let mut last = self.platform.capture.capture(&display)?;
+        while Instant::now() < end {
+            if let Err(Refusal::Stopped(channel)) = self.pause(QUIET) {
+                return Err(PlatformError::Stopped(channel));
+            }
+            let next = self.platform.capture.capture(&display)?;
+            if next == last {
+                break;
+            }
+            last = next;
+        }
+        Ok(())
     }
 
     /// Judge `action`, chosen from `seen`, against the screen as it is now, then run it.
@@ -273,6 +304,10 @@ impl Session {
             std::thread::sleep(left.min(POLL));
         }
     }
+}
+
+fn no_display() -> PlatformError {
+    PlatformError::Unavailable("no display is connected".into())
 }
 
 fn pick_display<'a>(
