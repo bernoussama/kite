@@ -742,12 +742,10 @@ pub fn describe(action: &AgentAction) -> String {
         n => format!("{n} characters"),
     };
     match action {
-        AgentAction::AxInvoke { action, .. } => match action {
-            Some(name) => format!("Use control: {name}"),
-            None => "Use control".into(),
-        },
         AgentAction::AxSetValue { value, .. } => format!("Fill field with {}", chars(value)),
-        AgentAction::Click { count: 2, .. } => "Double-click".into(),
+        AgentAction::Click { count, .. } if *count == kite_core::action::ClickCount::TWO => {
+            "Double-click".into()
+        }
         AgentAction::Click { .. } => "Click".into(),
         AgentAction::Drag { .. } => "Drag".into(),
         AgentAction::Scroll { .. } => "Scroll".into(),
@@ -758,7 +756,7 @@ pub fn describe(action: &AgentAction) -> String {
             format!("Press {}", keys.join("+"))
         }
         AgentAction::GuideDraw { .. } => "Mark the screen".into(),
-        AgentAction::Wait { ms } => format!("Wait {ms} ms"),
+        AgentAction::Wait { ms } => format!("Wait {} ms", ms.get()),
         AgentAction::Done { .. } => "Finish".into(),
     }
 }
@@ -895,7 +893,7 @@ mod tests {
         AgentAction::Click {
             target,
             button: MouseButton::Left,
-            count: 1,
+            count: kite_core::action::ClickCount::ONE,
         }
     }
 

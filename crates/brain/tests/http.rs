@@ -5,7 +5,7 @@ use kite_brain::config::BrainConfig;
 use kite_brain::provider::{
     AnthropicProvider, LlmProvider, OpenAiCompatProvider, ProviderError, TurnRequest,
 };
-use kite_core::action::AgentAction;
+use kite_core::action::{AgentAction, RunMode, WaitMs};
 use kite_core::os::SttProvider;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -91,6 +91,7 @@ fn body_base(request: &str) -> &str {
 
 fn turn_request() -> TurnRequest {
     TurnRequest {
+        mode: RunMode::Drive,
         system: "You are Kite.".into(),
         history: vec![kite_brain::provider::HistoryTurn::user("click save")],
         ax_summary: "Window: Settings".into(),
@@ -172,7 +173,12 @@ fn openai_compat_provider_falls_back_to_non_streaming_json() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(items, vec![AgentAction::Wait { ms: 12 }]);
+    assert_eq!(
+        items,
+        vec![AgentAction::Wait {
+            ms: WaitMs::new(12).unwrap()
+        }]
+    );
     let request = server.finish();
     assert!(request.contains("\"stream\":true"));
 }

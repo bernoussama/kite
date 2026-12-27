@@ -320,7 +320,7 @@ fn sample_plan(text: String) -> Result<Vec<AgentAction>, Box<dyn Error>> {
         AgentAction::Click {
             target: center()?,
             button: MouseButton::Left,
-            count: 1,
+            count: kite_core::action::ClickCount::ONE,
         },
     ];
     if !text.is_empty() {
@@ -504,7 +504,7 @@ fn fake_turn(mode: RunMode) -> Vec<AgentAction> {
             AgentAction::Click {
                 target: Target::AxId(fakes::SAVE.into()),
                 button: MouseButton::Left,
-                count: 1,
+                count: kite_core::action::ClickCount::ONE,
             },
             done,
         ],
@@ -537,7 +537,7 @@ fn fake_turn(mode: RunMode) -> Vec<AgentAction> {
             AgentAction::Click {
                 target: Target::AxId(fakes::SAVE.into()),
                 button: MouseButton::Left,
-                count: 1,
+                count: kite_core::action::ClickCount::ONE,
             },
             done,
         ],
@@ -682,9 +682,6 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
 
 fn describe(action: &AgentAction) -> String {
     match action {
-        AgentAction::AxInvoke { id, action } => {
-            format!("ax_invoke {id} {}", action.as_deref().unwrap_or("default"))
-        }
         AgentAction::AxSetValue { id, value } => {
             format!("ax_set_value {id} ({} chars)", value.chars().count())
         }
@@ -693,12 +690,12 @@ fn describe(action: &AgentAction) -> String {
             format!("drag {} -> {}", target_name(from), target_name(to))
         }
         AgentAction::Scroll { target, dx, dy } => {
-            format!("scroll {} ({dx},{dy})", target_name(target))
+            format!("scroll {} ({},{})", target_name(target), dx.get(), dy.get())
         }
         AgentAction::TypeText { text } => format!("type_text ({} chars)", text.chars().count()),
         AgentAction::KeyChord { mods, key } => format!("key_chord {mods:?} + {key}"),
         AgentAction::GuideDraw { commands } => format!("guide_draw ({} commands)", commands.len()),
-        AgentAction::Wait { ms } => format!("wait {ms}ms"),
+        AgentAction::Wait { ms } => format!("wait {}ms", ms.get()),
         AgentAction::Done { summary } => format!("done {summary}"),
     }
 }

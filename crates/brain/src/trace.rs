@@ -95,6 +95,12 @@ impl Trace {
         self.step(json!({"step": "end", "outcome": outcome}));
     }
 
+    /// Record a redacted raw reply that failed to parse, kept separate from `"error"` so
+    /// [`report`] does not double-count it.
+    pub fn raw_reply(&self, why: &str, raw: &str) {
+        self.step(json!({"step": "raw_reply", "why": why, "raw": raw}));
+    }
+
     fn step(&self, mut step: Value) {
         let Some((_, file)) = &self.folder else {
             return;

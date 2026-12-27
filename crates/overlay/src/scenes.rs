@@ -196,7 +196,7 @@ fn bar(ui: &mut UiState) {
             AgentAction::Click {
                 target: Target::Global(GlobalPt { x: 0.0, y: 0.0 }),
                 button: Default::default(),
-                count: 1,
+                count: kite_core::action::ClickCount::ONE,
             },
             Vec::new(),
         ),

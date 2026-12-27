@@ -7,7 +7,7 @@ use kite_brain::runner::{
     AgentRequest, AgentRunner, Conversation, RunEvent, RunOutcome, RunSummary,
 };
 use kite_brain::trace;
-use kite_core::action::{AgentAction, MouseButton, OverlayCmd, RunMode, Target};
+use kite_core::action::{AgentAction, ClickCount, MouseButton, OverlayCmd, RunMode, Target};
 use kite_core::coords::GlobalPt;
 use kite_core::fakes::{
     self, APP, DELETE, EMAIL, FAKE_SECRET, FakeAccessibility, FakeInputInjector, FakeScreenCapture,
@@ -62,7 +62,7 @@ fn click(id: &str) -> AgentAction {
     AgentAction::Click {
         target: Target::AxId(id.into()),
         button: MouseButton::Left,
-        count: 1,
+        count: ClickCount::ONE,
     }
 }
 
@@ -74,7 +74,7 @@ fn nowhere() -> AgentAction {
             y: 400.0,
         }),
         button: MouseButton::Left,
-        count: 1,
+        count: ClickCount::ONE,
     }
 }
 
@@ -233,6 +233,7 @@ fn background_acts_through_ax_only_and_refuses_pointer_input() {
             value: "new@example.com".into(),
         },
         click(SAVE),
+        nowhere(),
     ];
     let provider = ScriptedFakeProvider::new(vec![steps, vec![done("updated email")]]);
     let mut req = request("update the email", RunMode::Background);
@@ -241,12 +242,15 @@ fn background_acts_through_ax_only_and_refuses_pointer_input() {
     let (summary, events) = run(&mut rig, config, &provider, req);
     assert_eq!(summary.outcome, RunOutcome::Done("updated email".into()));
     assert_eq!(summary.refused, 1);
-    assert_eq!(summary.executed, 2);
+    assert_eq!(summary.executed, 3);
     assert!(rig.input.0.borrow().is_empty());
     let ax = rig.ax.0.borrow();
     assert!(matches!(
         ax.performed.as_slice(),
-        [AxOp::SetValue { id, value }] if id == EMAIL && value == "new@example.com"
+        [
+            AxOp::SetValue { id, value },
+            AxOp::Invoke { id: clicked, .. }
+        ] if id == EMAIL && value == "new@example.com" && clicked == SAVE
     ));
     assert!(
         ax.nodes
@@ -718,4 +722,90 @@ fn what_an_action_touched_is_the_same_in_the_history_and_the_trace() {
     let trace = std::fs::read_to_string(run.path().join("trace.jsonl")).unwrap();
     let did = trace.lines().find(|l| l.contains("\"did\"")).unwrap();
     assert!(did.contains(r#""name":"Save""#), "{did}");
+}
+
+#[test]
+fn parse_error_records_redacted_raw_reply_and_generated_prompt_lists_mode_actions() {
+    let mut rig = Rig::new(SafetyGate::background(APP));
+    let provider = ScriptedFakeProvider::new(vec![]);
+    provider.push_raw_turn(vec![Err(
+        kite_brain::provider::ProviderError::ProtocolRaw {
+            message: "malformed action JSON".into(),
+            raw: kite_brain::protocol::redact_raw_reply(
+                r#"{"actions":[{"type":"type_text","text":"super-secret-value","broken"#,
+            ),
+        },
+    )]);
+    provider.push_turn(vec![done("ok")]);
+    let config = rig.config();
+    let (summary, _) = run(
+        &mut rig,
+        config,
+        &provider,
+        request("check prompt", RunMode::Background),
+    );
+    assert_eq!(summary.outcome, RunOutcome::Done("ok".into()));
+    let sys = &provider.requests()[0].system;
+    assert!(!sys.contains("ax_invoke"), "{sys}");
+    assert!(sys.contains("wheel notches"), "{sys}");
+    for name in kite_core::action::action_names(RunMode::Background) {
+        assert!(sys.contains(&name), "missing {name} in {sys}");
+    }
+    let traces = rig.memory.path().join("traces");
+    let run_dir = std::fs::read_dir(traces).unwrap().next().unwrap().unwrap();
+    let trace_text = std::fs::read_to_string(run_dir.path().join("trace.jsonl")).unwrap();
+    let raw_line = trace_text
+        .lines()
+        .find(|l| l.contains("\"raw_reply\""))
+        .expect("raw_reply trace entry");
+    assert!(!raw_line.contains("super-secret-value"), "{raw_line}");
+    assert!(raw_line.contains("[redacted]"), "{raw_line}");
+    assert_eq!(
+        trace_text
+            .lines()
+            .filter(|l| l.contains("\"step\":\"error\""))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn summarize_ax_marks_offscreen_and_partially_offscreen_nodes() {
+    let mut rig = Rig::new(SafetyGate::drive());
+    let mut snap = rig.session.observe().unwrap();
+    let d = snap.display.rect;
+    let mut nodes = snap.tree.nodes().to_vec();
+    nodes.push(kite_core::screen_graph::AxNode {
+        id: "a_partial".into(),
+        role: "panel".into(),
+        name: "Tall".into(),
+        bounds: Some(kite_core::coords::GlobalRect::new(
+            d.x + 10.0,
+            d.y + d.h - 100.0,
+            200.0,
+            600.0,
+        )),
+        ..Default::default()
+    });
+    nodes.push(kite_core::screen_graph::AxNode {
+        id: "a_gone".into(),
+        role: "panel".into(),
+        name: "Gone".into(),
+        bounds: Some(kite_core::coords::GlobalRect::new(
+            d.x + d.w + 20.0,
+            d.y,
+            100.0,
+            100.0,
+        )),
+        ..Default::default()
+    });
+    snap.tree = kite_core::screen_graph::AxTree::new(nodes, false);
+    let summary = kite_brain::runner::summarize_ax(&snap);
+    let partial = summary
+        .lines()
+        .find(|l| l.contains("id=a_partial"))
+        .unwrap();
+    let gone = summary.lines().find(|l| l.contains("id=a_gone")).unwrap();
+    assert!(partial.contains("partially_offscreen"), "{partial}");
+    assert!(gone.contains(" offscreen"), "{gone}");
 }
