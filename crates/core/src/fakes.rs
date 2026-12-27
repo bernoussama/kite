@@ -101,6 +101,8 @@ pub struct ScreenState {
     pub window: Option<WindowIdentity>,
     /// Window that `focus` may restore if focus moved away during a question.
     pub restore_window: Option<WindowIdentity>,
+    /// What `windows` lists and `switch_to` can reach.
+    pub others: Vec<WindowIdentity>,
     pub frame: Frame,
 }
 
@@ -113,6 +115,7 @@ impl Default for FakeScreenCapture {
             displays: displays(),
             window: Some(window()),
             restore_window: None,
+            others: Vec::new(),
             frame: blank_frame(),
         })))
     }
@@ -137,6 +140,15 @@ impl ScreenCapture for FakeScreenCapture {
 
     fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
         Ok(false)
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
+        Ok(self.0.borrow().others.clone())
+    }
+
+    fn switch_to(&mut self, permit: Permit<WindowOp>) -> Result<()> {
+        self.0.borrow_mut().window = Some(permit.into_op().0);
+        Ok(())
     }
 
     fn focus(&mut self, window: &WindowIdentity) -> Result<()> {

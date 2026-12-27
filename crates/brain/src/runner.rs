@@ -623,7 +623,8 @@ fn base_instructions(mode: RunMode) -> String {
     format!(
         "You are Kite, a desktop voice, text and ink agent.\n{mode_rule}\n\
          Reply only by calling the emit_actions tool with a JSON object {{\"actions\":[...]}}.\n\
-         Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, guide_draw, wait, done.\n\
+         Action types: ax_invoke, ax_set_value, click, drag, scroll, type_text, key_chord, switch_window, guide_draw, wait, done.\n\
+         To use another open window, switch_window to it as the last step; its contents come with the next observation.\n\
          Targets are {{\"ax_id\":\"a12\"}} from the accessibility summary, or {{\"norm\":{{\"x\":0.0,\"y\":0.0}}}} (0..1 on the captured display), or global coordinates.\n\
          Prefer accessibility targets over coordinates.\n\
          Batches run in order, so send every step you are sure of together. A fresh observation follows each batch.\n\
@@ -667,6 +668,7 @@ fn describe_goal_action(action: &AgentAction) -> String {
         AgentAction::TypeText { text } => format!("type_text({} chars)", text.chars().count()),
         AgentAction::KeyChord { mods, key } => format!("key_chord({mods:?} + {key})"),
         AgentAction::GuideDraw { commands } => format!("guide_draw({} commands)", commands.len()),
+        AgentAction::SwitchWindow { window } => format!("switch_window({window})"),
         AgentAction::Wait { ms } => format!("wait({ms}ms)"),
         AgentAction::Done { summary } => {
             let short: String = summary.chars().take(80).collect();
@@ -707,6 +709,15 @@ pub fn summarize_ax(seen: &ScreenSnapshot) -> String {
         ));
     } else {
         out.push_str("Window: none focused\n");
+    }
+    if !seen.others.is_empty() {
+        out.push_str("Other open windows (switch_window takes the id):\n");
+        for w in seen.others.iter().take(30) {
+            out.push_str(&format!(
+                "- id={} class={:?} title={:?}\n",
+                w.address, w.class, w.title
+            ));
+        }
     }
     let r = seen.display.rect;
     out.push_str(&format!(

@@ -83,9 +83,12 @@ impl Session {
             };
             if steady {
                 let grid = self.grids.entry(display.name.clone()).or_default();
-                return Ok(ScreenSnapshot::new(
-                    displays, display, window, tree, frame, grid,
-                ));
+                let mut seen = ScreenSnapshot::new(displays, display, window, tree, frame, grid);
+                seen.others = self.platform.capture.windows()?;
+                if let Some(focused) = &seen.window {
+                    seen.others.retain(|w| w.address != focused.address);
+                }
+                return Ok(seen);
             }
         }
         Err(PlatformError::Unavailable(
@@ -250,6 +253,7 @@ impl Session {
                     .accessibility
                     .perform(permit, window.process)?;
             }
+            Allowed::Window(permit) => self.platform.capture.switch_to(permit)?,
             Allowed::Overlay(commands) => return Ok(Outcome::Draw(commands)),
             Allowed::Done(summary) => return Ok(Outcome::Done(summary)),
             Allowed::Wait(time) => {

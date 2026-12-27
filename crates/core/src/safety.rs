@@ -6,8 +6,8 @@
 use crate::action::{AgentAction, Modifier, OverlayCmd, RunMode, Target};
 use crate::coords::{GlobalPt, norm_to_global};
 use crate::landing::{Kind, Landing, Spot};
-use crate::os::{AxOp, InputOp, StopChannel};
-use crate::screen_graph::{AxNode, ProcessRef, ScreenSnapshot, Stale};
+use crate::os::{AxOp, InputOp, StopChannel, WindowOp};
+use crate::screen_graph::{AxNode, ProcessRef, ScreenSnapshot, Stale, WindowIdentity};
 use std::time::{Duration, Instant};
 
 pub use seal::Permit;
@@ -115,6 +115,7 @@ use seal::{Cleared, Consent};
 pub enum Allowed {
     Input(Permit<InputOp>),
     Ax(Permit<AxOp>),
+    Window(Permit<WindowOp>),
     Overlay(Vec<OverlayCmd>),
     Wait(Duration),
     Done(String),
@@ -220,6 +221,7 @@ pub struct SafetyGate {
 enum Op {
     Input(InputOp),
     Ax(AxOp),
+    Window(WindowOp),
     Overlay(Vec<OverlayCmd>),
     Wait(Duration),
     Done(String),
@@ -348,6 +350,7 @@ impl SafetyGate {
         Verdict::Allow(match op {
             Op::Input(op) => Allowed::Input(Permit::new(op, &cleared)),
             Op::Ax(op) => Allowed::Ax(Permit::new(op, &cleared)),
+            Op::Window(op) => Allowed::Window(Permit::new(op, &cleared)),
             Op::Overlay(commands) => Allowed::Overlay(commands),
             Op::Wait(time) => Allowed::Wait(time),
             Op::Done(summary) => Allowed::Done(summary),
@@ -400,6 +403,18 @@ impl SafetyGate {
         };
         let input = |op| Ok(Op::Input(op));
         match action {
+            AgentAction::SwitchWindow { window } => {
+                // Only a window the model was told about, still open in the same process.
+                let listed = |w: &&WindowIdentity| w.address == *window;
+                let told = ctx.seen.others.iter().find(listed);
+                let told = told.ok_or_else(|| {
+                    Refusal::Invalid(format!("{window} is not one of the listed windows"))
+                })?;
+                let open = ctx.now.others.iter().find(listed);
+                let open = open.filter(|w| w.process == told.process);
+                let open = open.ok_or(Refusal::Stale(Stale::Window))?;
+                Ok(Op::Window(WindowOp(open.clone())))
+            }
             AgentAction::AxInvoke { id, action } => {
                 ctx.seen.check_node(ctx.now, id)?;
                 let offered = ctx.now.tree.get(id).map_or(&[][..], |n| &n.actions);
@@ -581,6 +596,7 @@ impl SafetyGate {
                 }
             }
             AgentAction::Scroll { .. }
+            | AgentAction::SwitchWindow { .. }
             | AgentAction::GuideDraw { .. }
             | AgentAction::Wait { .. }
             | AgentAction::Done { .. } => harmless,
@@ -630,6 +646,7 @@ impl SafetyGate {
             AgentAction::GuideDraw { commands } => {
                 format!("draw {} overlay item(s)", commands.len())
             }
+            AgentAction::SwitchWindow { window } => format!("switch to window {window}"),
             AgentAction::Wait { ms } => format!("wait {ms} ms"),
             AgentAction::Done { summary } => format!("done: {summary}"),
         };
@@ -694,7 +711,7 @@ fn is_dialog_choice(spot: &Spot) -> bool {
 fn is_action_control(spot: &Spot) -> bool {
     matches!(
         spot.role.to_lowercase().as_str(),
-        "link" | "menu item" | "check menu item" | "radio menu item" | "tearoff menu item"
+        "link" | "menu" | "menu item" | "check menu item" | "radio menu item" | "tearoff menu item"
     )
 }
 

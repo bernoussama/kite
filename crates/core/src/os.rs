@@ -49,7 +49,21 @@ pub trait ScreenCapture {
     fn focus(&mut self, _window: &WindowIdentity) -> Result<()> {
         Ok(())
     }
+    /// The open windows, most recently used first. Empty where Kite cannot list them.
+    fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
+        Ok(Vec::new())
+    }
+    /// Bring an approved window to the front and focus it.
+    fn switch_to(&mut self, _permit: Permit<WindowOp>) -> Result<()> {
+        Err(PlatformError::Unavailable(
+            "switching windows is not supported here".into(),
+        ))
+    }
 }
+
+/// An approved change of the focused window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowOp(pub WindowIdentity);
 
 /// An approved accessibility write.
 #[derive(Clone, Debug, PartialEq)]

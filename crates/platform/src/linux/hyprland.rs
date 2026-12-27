@@ -3,7 +3,8 @@
 use super::{atspi, wayland};
 use crate::tool;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
-use kite_core::os::{PlatformError, Result, ScreenCapture, WindowQuery};
+use kite_core::os::{PlatformError, Result, ScreenCapture, WindowOp, WindowQuery};
+use kite_core::safety::Permit;
 use kite_core::screen_graph::{Frame, WindowIdentity};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -285,40 +286,70 @@ impl ScreenCapture for WaylandCapture {
         if atspi::process(window.process.pid) != Some(window.process) {
             return Ok(());
         }
-        let lua = format!(
-            r#"hl.dsp.focus({{ window = "address:{}" }})"#,
-            window.address
-        );
-        let reply = tool::run(
-            Command::new("hyprctl").args(["dispatch", &lua]),
+        focus_address(&window.address);
+        Ok(())
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
+        if !self.hyprctl {
+            return Ok(Vec::new());
+        }
+        let mut clients: Vec<Client> = hyprctl("clients")?;
+        clients.retain(|c| c.mapped && !c.hidden && c.pid != i64::from(std::process::id()));
+        clients.sort_by_key(|c| c.focus_order);
+        Ok(clients.into_iter().filter_map(Client::identity).collect())
+    }
+
+    fn switch_to(&mut self, permit: Permit<WindowOp>) -> Result<()> {
+        let WindowOp(window) = permit.into_op();
+        if !is_hypr_address(&window.address)
+            || atspi::process(window.process.pid) != Some(window.process)
+        {
+            return Err(PlatformError::Unavailable("that window is gone".into()));
+        }
+        if focus_address(&window.address) {
+            Ok(())
+        } else {
+            Err(PlatformError::Unavailable(format!(
+                "Hyprland did not focus {}",
+                window.class
+            )))
+        }
+    }
+}
+
+/// Ask Hyprland to focus a window, and wait a moment to see that it did.
+fn focus_address(address: &str) -> bool {
+    let lua = format!(r#"hl.dsp.focus({{ window = "address:{address}" }})"#);
+    let reply = tool::run(
+        Command::new("hyprctl").args(["dispatch", &lua]),
+        &[],
+        TIMEOUT,
+    );
+    let lua_ok = reply.as_ref().is_ok_and(|out| {
+        let text = String::from_utf8_lossy(out);
+        let trimmed = text.trim();
+        !trimmed.starts_with("error") && !trimmed.starts_with("Invalid")
+    });
+    if !lua_ok {
+        let target = format!("address:{address}");
+        let _ = tool::run(
+            Command::new("hyprctl").args(["dispatch", "focuswindow", &target]),
             &[],
             TIMEOUT,
         );
-        let lua_ok = reply.as_ref().is_ok_and(|out| {
-            let text = String::from_utf8_lossy(out);
-            let trimmed = text.trim();
-            !trimmed.starts_with("error") && !trimmed.starts_with("Invalid")
-        });
-        if !lua_ok {
-            let target = format!("address:{}", window.address);
-            let _ = tool::run(
-                Command::new("hyprctl").args(["dispatch", "focuswindow", &target]),
-                &[],
-                TIMEOUT,
-            );
-        }
-        for _ in 0..10 {
-            if let Ok(clients) = hyprctl::<Vec<Client>>("clients")
-                && clients
-                    .iter()
-                    .any(|c| c.address == window.address && c.focus_order == 0)
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
     }
+    for _ in 0..10 {
+        if let Ok(clients) = hyprctl::<Vec<Client>>("clients")
+            && clients
+                .iter()
+                .any(|c| c.address == address && c.focus_order == 0)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 /// Binary PPM as `grim` writes it: `P6 <width> <height> 255`, then RGB.

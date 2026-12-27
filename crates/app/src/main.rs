@@ -698,6 +698,7 @@ fn describe(action: &AgentAction) -> String {
         AgentAction::TypeText { text } => format!("type_text ({} chars)", text.chars().count()),
         AgentAction::KeyChord { mods, key } => format!("key_chord {mods:?} + {key}"),
         AgentAction::GuideDraw { commands } => format!("guide_draw ({} commands)", commands.len()),
+        AgentAction::SwitchWindow { window } => format!("switch to window {window}"),
         AgentAction::Wait { ms } => format!("wait {ms}ms"),
         AgentAction::Done { summary } => format!("done {summary}"),
     }

@@ -265,3 +265,31 @@ fn allowing_after_focus_follows_mouse_restores_the_target_window_and_never_hits_
     assert_eq!(outcome, Outcome::Refused(Refusal::Stale(Stale::Window)));
     assert!(gone.input.0.borrow().is_empty());
 }
+
+#[test]
+fn drive_switches_only_to_a_window_it_listed_that_is_still_open() {
+    let mut rig = rig(SafetyGate::drive());
+    let other = WindowIdentity {
+        address: "0xother".into(),
+        title: "Notes".into(),
+        ..window()
+    };
+    rig.screen.0.borrow_mut().others = vec![window(), other.clone()];
+    let seen = rig.session.observe().unwrap();
+    // The focused window is not one of the others.
+    assert_eq!(seen.others, vec![other.clone()]);
+    let switch = |to: &str| AgentAction::SwitchWindow { window: to.into() };
+
+    let outcome = rig.session.step(&switch("0xmade-up"), &seen).unwrap();
+    assert!(matches!(outcome, Outcome::Refused(Refusal::Invalid(_))));
+
+    rig.screen.0.borrow_mut().others.clear();
+    let outcome = rig.session.step(&switch("0xother"), &seen).unwrap();
+    assert_eq!(outcome, Outcome::Refused(Refusal::Stale(Stale::Window)));
+
+    rig.screen.0.borrow_mut().others = vec![other];
+    let outcome = rig.session.step(&switch("0xother"), &seen).unwrap();
+    assert_eq!(outcome, Outcome::Executed);
+    let focused = rig.screen.window(WindowQuery::Focused).unwrap().unwrap();
+    assert_eq!(focused.address, "0xother");
+}

@@ -315,6 +315,8 @@ pub struct ScreenSnapshot {
     /// The display `frame` and `tiles` describe.
     pub display: DisplayRect,
     pub window: Option<WindowIdentity>,
+    /// The other open windows, which the model may switch to.
+    pub others: Vec<WindowIdentity>,
     pub tree: AxTree,
     frame: Frame,
     tiles: TileGrid,
@@ -360,6 +362,7 @@ impl ScreenSnapshot {
             displays,
             display,
             window,
+            others: Vec::new(),
             tree,
             frame,
             tiles: tiles.clone(),

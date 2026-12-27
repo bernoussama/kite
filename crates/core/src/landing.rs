@@ -261,6 +261,25 @@ fn chain<'a>(tree: &'a AxTree, id: &str) -> Vec<&'a AxNode> {
     found
 }
 
+/// The element `id` of `tree`, if it is a menu with a name, as in a menu bar.
+fn named_menu(tree: &AxTree, id: &str) -> Option<Landing> {
+    let chain = chain(tree, id);
+    let menu = chain
+        .first()
+        .filter(|n| n.role.eq_ignore_ascii_case("menu"))?;
+    let name = words(menu);
+    (!name.is_empty() && !menu.sensitive).then(|| {
+        Landing::On(Spot {
+            id: Some(menu.id.clone()),
+            kind: Kind::Control,
+            role: menu.role.clone(),
+            name,
+            dialog: chain.iter().any(|n| is_dialog(n)),
+            secret: false,
+        })
+    })
+}
+
 /// Read a spot from an element of `tree`.
 fn element(tree: &AxTree, id: &str) -> Landing {
     read(&chain(tree, id), tree)
@@ -356,9 +375,15 @@ pub(crate) fn resolve(
     match action {
         AgentAction::Click { target, .. } => vec![at(target)],
         AgentAction::Drag { from, to } => vec![at(from), at(to)],
-        AgentAction::AxInvoke { id, .. } | AgentAction::AxSetValue { id, .. } => {
-            vec![element(&now.tree, id)]
+        // Invoking a menu by its id opens that menu. A click at a point of one stays
+        // unknown, as it may land on an item the menu does not tell of.
+        AgentAction::AxInvoke { id, .. } => {
+            let found = element(&now.tree, id);
+            let menu = (found == Landing::Unknown("only a menu".into()))
+                .then(|| named_menu(&now.tree, id));
+            vec![menu.flatten().unwrap_or(found)]
         }
+        AgentAction::AxSetValue { id, .. } => vec![element(&now.tree, id)],
         AgentAction::KeyChord { .. } | AgentAction::TypeText { .. } => vec![focused()],
         _ => Vec::new(),
     }
@@ -367,6 +392,8 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::MouseButton;
+    use crate::screen_graph::TileGrid;
 
     fn node(id: &str, parent: Option<&str>, role: &str, name: &str) -> AxNode {
         AxNode {
@@ -435,6 +462,36 @@ mod tests {
         assert_eq!(name(&over(vec![node("h1", None, "button", "Later")])), None);
         let risky = over(vec![node("h1", None, "menu item", "Delete")]);
         assert_eq!(name(&risky), Some((Kind::Control, "Delete")));
+    }
+
+    #[test]
+    fn invoking_a_named_menu_by_its_id_is_known_and_still_judged_by_its_name() {
+        let menu = |name: &str| {
+            let mut node = node("a1", None, "menu", name);
+            node.bounds = Some(crate::fakes::window().bounds);
+            let mut seen = crate::fakes::snapshot(&mut TileGrid::default());
+            seen.tree = AxTree::new(vec![node.clone()], false);
+            let on = |action: AgentAction| {
+                let hit = |_| Ok(AxTree::new(vec![node.clone()], false));
+                resolve(&action, &seen, &seen, hit, || true).remove(0)
+            };
+            let invoked = on(AgentAction::AxInvoke {
+                id: "a1".into(),
+                action: None,
+            });
+            let clicked = on(AgentAction::Click {
+                target: Target::AxId("a1".into()),
+                button: MouseButton::Left,
+                count: 1,
+            });
+            (invoked, clicked)
+        };
+        let (invoked, clicked) = menu("Filters");
+        assert_eq!(name(&invoked), Some((Kind::Control, "Filters")));
+        assert_eq!(name(&clicked), None);
+        assert_eq!(name(&menu("").0), None);
+        let risk = crate::safety::press(&menu("Delete everything in this folder now").0);
+        assert!(matches!(risk, crate::safety::Risk::Risky(_)), "{risk:?}");
     }
 
     #[test]

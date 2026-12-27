@@ -151,6 +151,15 @@ pub fn actions_schema() -> Value {
         json!({
             "type": "object",
             "properties": {
+                "type": {"const": "switch_window"},
+                "window": string("Id of one of the listed other windows")
+            },
+            "required": ["type", "window"],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "properties": {
                 "type": {"const": "guide_draw"},
                 "commands": {"type": "array", "items": overlay}
             },
@@ -992,6 +1001,7 @@ mod tests {
             "scroll",
             "type_text",
             "key_chord",
+            "switch_window",
             "guide_draw",
             "wait",
             "done",
