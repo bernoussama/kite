@@ -758,6 +758,7 @@ pub fn describe(action: &AgentAction) -> String {
             format!("Press {}", keys.join("+"))
         }
         AgentAction::GuideDraw { .. } => "Mark the screen".into(),
+        AgentAction::SwitchWindow { .. } => "Switch window".into(),
         AgentAction::Wait { ms } => format!("Wait {ms} ms"),
         AgentAction::Done { .. } => "Finish".into(),
     }

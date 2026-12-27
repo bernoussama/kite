@@ -3,10 +3,12 @@
 use super::{atspi, wayland};
 use crate::tool;
 use kite_core::coords::{DisplayRect, GlobalPt, GlobalRect};
-use kite_core::os::{PlatformError, Result, ScreenCapture, WindowQuery};
+use kite_core::os::{PlatformError, Result, ScreenCapture, WindowOp, WindowQuery};
+use kite_core::safety::Permit;
 use kite_core::screen_graph::{Frame, WindowIdentity};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::io::IsTerminal;
 use std::process::Command;
 use std::time::Duration;
 
@@ -285,40 +287,98 @@ impl ScreenCapture for WaylandCapture {
         if atspi::process(window.process.pid) != Some(window.process) {
             return Ok(());
         }
-        let lua = format!(
-            r#"hl.dsp.focus({{ window = "address:{}" }})"#,
-            window.address
-        );
-        let reply = tool::run(
-            Command::new("hyprctl").args(["dispatch", &lua]),
+        focus_address(&window.address);
+        Ok(())
+    }
+
+    fn runs_kite(&mut self, window: &WindowIdentity) -> bool {
+        // Without a terminal, Kite was started by a launcher, whose windows are fair game.
+        std::io::stdin().is_terminal()
+            && started_by(std::process::id(), window.process.pid, |pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+            })
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
+        if !self.hyprctl {
+            return Ok(Vec::new());
+        }
+        let mut clients: Vec<Client> = hyprctl("clients")?;
+        clients.retain(|c| c.mapped && !c.hidden && c.pid != i64::from(std::process::id()));
+        clients.sort_by_key(|c| c.focus_order);
+        Ok(clients.into_iter().filter_map(Client::identity).collect())
+    }
+
+    fn switch_to(&mut self, permit: Permit<WindowOp>) -> Result<()> {
+        let WindowOp(window) = permit.into_op();
+        if !is_hypr_address(&window.address)
+            || atspi::process(window.process.pid) != Some(window.process)
+        {
+            return Err(PlatformError::Unavailable("that window is gone".into()));
+        }
+        if focus_address(&window.address) {
+            Ok(())
+        } else {
+            Err(PlatformError::Unavailable(format!(
+                "Hyprland did not focus {}",
+                window.class
+            )))
+        }
+    }
+}
+
+/// Whether `ancestor` is `pid` or one of the processes that started it, going by each
+/// one's `/proc/<pid>/stat`. A terminal that serves all its windows from one process counts
+/// for each of them, as they cannot be told apart.
+fn started_by(mut pid: u32, ancestor: u32, stat: impl Fn(u32) -> Option<String>) -> bool {
+    // Process 1 started everything.
+    while pid > 1 {
+        if pid == ancestor {
+            return true;
+        }
+        let parent = stat(pid).and_then(|stat| {
+            // The name before the last `) ` may hold anything; then come state and parent.
+            let (_, rest) = stat.rsplit_once(") ")?;
+            rest.split(' ').nth(1)?.parse().ok()
+        });
+        let Some(parent) = parent else { return false };
+        pid = parent;
+    }
+    false
+}
+
+/// Ask Hyprland to focus a window, and wait a moment to see that it did.
+fn focus_address(address: &str) -> bool {
+    let lua = format!(r#"hl.dsp.focus({{ window = "address:{address}" }})"#);
+    let reply = tool::run(
+        Command::new("hyprctl").args(["dispatch", &lua]),
+        &[],
+        TIMEOUT,
+    );
+    let lua_ok = reply.as_ref().is_ok_and(|out| {
+        let text = String::from_utf8_lossy(out);
+        let trimmed = text.trim();
+        !trimmed.starts_with("error") && !trimmed.starts_with("Invalid")
+    });
+    if !lua_ok {
+        let target = format!("address:{address}");
+        let _ = tool::run(
+            Command::new("hyprctl").args(["dispatch", "focuswindow", &target]),
             &[],
             TIMEOUT,
         );
-        let lua_ok = reply.as_ref().is_ok_and(|out| {
-            let text = String::from_utf8_lossy(out);
-            let trimmed = text.trim();
-            !trimmed.starts_with("error") && !trimmed.starts_with("Invalid")
-        });
-        if !lua_ok {
-            let target = format!("address:{}", window.address);
-            let _ = tool::run(
-                Command::new("hyprctl").args(["dispatch", "focuswindow", &target]),
-                &[],
-                TIMEOUT,
-            );
-        }
-        for _ in 0..10 {
-            if let Ok(clients) = hyprctl::<Vec<Client>>("clients")
-                && clients
-                    .iter()
-                    .any(|c| c.address == window.address && c.focus_order == 0)
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
     }
+    for _ in 0..10 {
+        if let Ok(clients) = hyprctl::<Vec<Client>>("clients")
+            && clients
+                .iter()
+                .any(|c| c.address == address && c.focus_order == 0)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 /// Binary PPM as `grim` writes it: `P6 <width> <height> 255`, then RGB.
@@ -362,6 +422,20 @@ mod tests {
                 ("DP-2", GlobalRect::new(-1440.0, -600.0, 1440.0, 2560.0)),
             ]
         );
+    }
+
+    #[test]
+    fn a_terminal_that_started_kite_is_found_up_the_process_chain() {
+        // 30 is Kite, started by the shell 20 in the terminal 10.
+        let stat = |pid| match pid {
+            30 => Some("30 (kite) S 20 30".to_owned()),
+            20 => Some("20 (a ) b) S 10 20".to_owned()),
+            10 => Some("10 (foot) S 1 10".to_owned()),
+            _ => None,
+        };
+        assert!(started_by(30, 10, stat));
+        assert!(!started_by(30, 11, stat));
+        assert!(!started_by(30, 1, stat));
     }
 
     #[test]

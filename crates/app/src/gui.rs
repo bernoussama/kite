@@ -11,9 +11,9 @@ use kite_core::action::RunMode;
 use kite_core::annotation::AnnotationBundle;
 use kite_core::coords::DisplayRect;
 use kite_core::os::{
-    Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowQuery,
+    Platform, PlatformError, Result as OsResult, ScreenCapture, StopMonitor, WindowOp, WindowQuery,
 };
-use kite_core::safety::{Answer, TOO_SOON};
+use kite_core::safety::{Answer, Permit, TOO_SOON};
 use kite_core::screen_graph::{Frame, ProcessRef, WindowIdentity};
 use kite_core::session::Session;
 use kite_overlay::state::HudForm;
@@ -535,6 +535,18 @@ impl ScreenCapture for WithoutKite {
 
     fn focus(&mut self, window: &WindowIdentity) -> OsResult<()> {
         self.screen.focus(window)
+    }
+
+    fn runs_kite(&mut self, window: &WindowIdentity) -> bool {
+        self.screen.runs_kite(window)
+    }
+
+    fn windows(&mut self) -> OsResult<Vec<WindowIdentity>> {
+        self.screen.windows()
+    }
+
+    fn switch_to(&mut self, permit: Permit<WindowOp>) -> OsResult<()> {
+        self.screen.switch_to(permit)
     }
 }
 

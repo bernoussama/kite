@@ -227,3 +227,23 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: Against a local stand-in model, `opencode run --standalone` plus `session delete` cost 3.9 to 5.7 s a turn before the model's own time. A warm server costs about 0.1 s.
 - **Cost**: The first turn after a start still takes about 5 s. A change to the OpenCode configuration needs a Kite restart. The reply arrives whole, as it did before.
 - **Rejected alternatives**: `opencode run --server`, which still boots a CLI (1.3 s); the background service, which ignores the per-run agent.
+
+### 2026-12-27: Invoking a named menu needs no countdown
+
+- **Choice**: `ax_invoke` on a `menu` element with a name counts as pressing that control. A risky word in the name still asks. A click at a point of a menu stays unknown.
+- **Why**: 15 of 27 "cannot tell" pauses in real traces were menus in a menu bar. The owner approved it.
+- **Rejected alternatives**: Adding `menu` to the known controls everywhere, which would vouch for a click that lands on an unlisted item, or an Enter with a menu focused.
+
+### 2026-12-27: The model sees the open windows and may switch between them
+
+- **Choice**: Each turn lists the other windows with class and title. `switch_window` goes through the gate in Drive mode only, to a listed window still open in the same process.
+- **Why**: The model was told only about the focused window. The idea is from Skybleed's target list. The owner approved sending titles.
+- **Cost**: The titles of all open windows go to the model provider, and into traces.
+- **Rejected alternatives**: Class names without titles, which cannot tell two windows of one app apart.
+
+### 2026-12-27: Kite does not touch the terminal it was started from
+
+- **Choice**: When Kite was started from a terminal, that window is not listed for switching and input to it is refused. Switching away stays allowed.
+- **Why**: A real run switched to "the terminal", typed commands into the one running Kite, where nothing ran them, and ended Kite with Ctrl+C.
+- **Cost**: A terminal that serves every window from one process is refused as a whole. With only that window focused, the model has to switch away before it can open anything.
+- **Rejected alternatives**: Telling the model in the prompt, which screen text can override.

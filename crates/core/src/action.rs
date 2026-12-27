@@ -96,6 +96,10 @@ pub enum AgentAction {
         /// A single character or an XKB key name such as `Return`.
         key: String,
     },
+    /// Focus another open window, named by the id the observation lists it under.
+    SwitchWindow {
+        window: String,
+    },
     GuideDraw {
         commands: Vec<OverlayCmd>,
     },

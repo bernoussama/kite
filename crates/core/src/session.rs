@@ -83,9 +83,13 @@ impl Session {
             };
             if steady {
                 let grid = self.grids.entry(display.name.clone()).or_default();
-                return Ok(ScreenSnapshot::new(
-                    displays, display, window, tree, frame, grid,
-                ));
+                let mut seen = ScreenSnapshot::new(displays, display, window, tree, frame, grid);
+                seen.others = self.platform.capture.windows()?;
+                seen.others.retain(|w| !self.platform.capture.runs_kite(w));
+                if let Some(focused) = &seen.window {
+                    seen.others.retain(|w| w.address != focused.address);
+                }
+                return Ok(seen);
             }
         }
         Err(PlatformError::Unavailable(
@@ -211,6 +215,19 @@ impl Session {
         decide: impl FnOnce(&mut SafetyGate, &GateContext) -> Verdict,
     ) -> Result<Outcome> {
         let mut now = self.observe()?;
+        let reaches_window = !matches!(
+            action,
+            AgentAction::SwitchWindow { .. }
+                | AgentAction::GuideDraw { .. }
+                | AgentAction::Wait { .. }
+                | AgentAction::Done { .. }
+        );
+        if reaches_window
+            && let Some(window) = &now.window
+            && self.platform.capture.runs_kite(window)
+        {
+            return Ok(Outcome::Refused(Refusal::OwnTerminal));
+        }
         // Only then can it matter whether something still moves.
         if seen.moves() {
             self.note_movement(&mut now)?;
@@ -250,6 +267,7 @@ impl Session {
                     .accessibility
                     .perform(permit, window.process)?;
             }
+            Allowed::Window(permit) => self.platform.capture.switch_to(permit)?,
             Allowed::Overlay(commands) => return Ok(Outcome::Draw(commands)),
             Allowed::Done(summary) => return Ok(Outcome::Done(summary)),
             Allowed::Wait(time) => {
