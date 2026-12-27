@@ -191,6 +191,7 @@ fn main() -> ExitCode {
         Command::Traces => traces(),
         Command::Stop => stop(),
     };
+    kite_brain::opencode::shutdown();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -636,6 +637,9 @@ fn run_command(args: RunArgs) -> Result<(), Box<dyn Error>> {
         stt.as_ref(),
         bound_app,
     )?;
+    if !args.fake {
+        kite_brain::opencode::prewarm(&config.provider);
+    }
     let provider = provider(&config, mode, args.fake);
     let mut runner = AgentRunner::new(provider, config);
     let mut session = Session::new(platform, gate);

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod compositor;
 pub mod config;
 pub mod memory;
+pub mod opencode;
 pub mod protocol;
 pub mod provider;
 pub mod runner;

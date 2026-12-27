@@ -39,6 +39,9 @@ pub fn run(args: GuiArgs) -> Result<(), Box<dyn Error>> {
     if displays.is_empty() {
         return Err("no display to draw on; `kite doctor` says what is missing".into());
     }
+    if !args.fake {
+        kite_brain::opencode::prewarm(&config.provider);
+    }
     let (app, ui, intents) = OverlayApp::new(&config, displays.clone());
     #[cfg(target_os = "linux")]
     let _shared = share_controls(&ui, args.fake);
