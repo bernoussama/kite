@@ -103,6 +103,8 @@ pub struct ScreenState {
     pub restore_window: Option<WindowIdentity>,
     /// What `windows` lists and `switch_to` can reach.
     pub others: Vec<WindowIdentity>,
+    /// The address of the terminal Kite was started from, if any.
+    pub host: Option<String>,
     pub frame: Frame,
 }
 
@@ -116,6 +118,7 @@ impl Default for FakeScreenCapture {
             window: Some(window()),
             restore_window: None,
             others: Vec::new(),
+            host: None,
             frame: blank_frame(),
         })))
     }
@@ -140,6 +143,10 @@ impl ScreenCapture for FakeScreenCapture {
 
     fn covered(&mut self, _: &WindowIdentity, _: GlobalPt) -> Result<bool> {
         Ok(false)
+    }
+
+    fn runs_kite(&mut self, window: &WindowIdentity) -> bool {
+        self.0.borrow().host.as_deref() == Some(&window.address)
     }
 
     fn windows(&mut self) -> Result<Vec<WindowIdentity>> {

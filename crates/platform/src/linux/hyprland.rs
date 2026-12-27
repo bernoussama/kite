@@ -8,6 +8,7 @@ use kite_core::safety::Permit;
 use kite_core::screen_graph::{Frame, WindowIdentity};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::io::IsTerminal;
 use std::process::Command;
 use std::time::Duration;
 
@@ -290,6 +291,14 @@ impl ScreenCapture for WaylandCapture {
         Ok(())
     }
 
+    fn runs_kite(&mut self, window: &WindowIdentity) -> bool {
+        // Without a terminal, Kite was started by a launcher, whose windows are fair game.
+        std::io::stdin().is_terminal()
+            && started_by(std::process::id(), window.process.pid, |pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+            })
+    }
+
     fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
         if !self.hyprctl {
             return Ok(Vec::new());
@@ -316,6 +325,26 @@ impl ScreenCapture for WaylandCapture {
             )))
         }
     }
+}
+
+/// Whether `ancestor` is `pid` or one of the processes that started it, going by each
+/// one's `/proc/<pid>/stat`. A terminal that serves all its windows from one process counts
+/// for each of them, as they cannot be told apart.
+fn started_by(mut pid: u32, ancestor: u32, stat: impl Fn(u32) -> Option<String>) -> bool {
+    // Process 1 started everything.
+    while pid > 1 {
+        if pid == ancestor {
+            return true;
+        }
+        let parent = stat(pid).and_then(|stat| {
+            // The name before the last `) ` may hold anything; then come state and parent.
+            let (_, rest) = stat.rsplit_once(") ")?;
+            rest.split(' ').nth(1)?.parse().ok()
+        });
+        let Some(parent) = parent else { return false };
+        pid = parent;
+    }
+    false
 }
 
 /// Ask Hyprland to focus a window, and wait a moment to see that it did.
@@ -393,6 +422,20 @@ mod tests {
                 ("DP-2", GlobalRect::new(-1440.0, -600.0, 1440.0, 2560.0)),
             ]
         );
+    }
+
+    #[test]
+    fn a_terminal_that_started_kite_is_found_up_the_process_chain() {
+        // 30 is Kite, started by the shell 20 in the terminal 10.
+        let stat = |pid| match pid {
+            30 => Some("30 (kite) S 20 30".to_owned()),
+            20 => Some("20 (a ) b) S 10 20".to_owned()),
+            10 => Some("10 (foot) S 1 10".to_owned()),
+            _ => None,
+        };
+        assert!(started_by(30, 10, stat));
+        assert!(!started_by(30, 11, stat));
+        assert!(!started_by(30, 1, stat));
     }
 
     #[test]

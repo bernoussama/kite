@@ -49,6 +49,11 @@ pub trait ScreenCapture {
     fn focus(&mut self, _window: &WindowIdentity) -> Result<()> {
         Ok(())
     }
+    /// Whether `window` is the terminal Kite was started from. Keys sent there reach Kite
+    /// itself, and Ctrl+C ends it.
+    fn runs_kite(&mut self, _window: &WindowIdentity) -> bool {
+        false
+    }
     /// The open windows, most recently used first. Empty where Kite cannot list them.
     fn windows(&mut self) -> Result<Vec<WindowIdentity>> {
         Ok(Vec::new())

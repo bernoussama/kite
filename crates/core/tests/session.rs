@@ -293,3 +293,28 @@ fn drive_switches_only_to_a_window_it_listed_that_is_still_open() {
     let focused = rig.screen.window(WindowQuery::Focused).unwrap().unwrap();
     assert_eq!(focused.address, "0xother");
 }
+
+#[test]
+fn kite_keeps_its_hands_off_the_terminal_it_runs_in() {
+    let mut rig = rig(SafetyGate::drive());
+    let other = WindowIdentity {
+        address: "0xother".into(),
+        ..window()
+    };
+    let terminal = window().address;
+    rig.screen.0.borrow_mut().others = vec![other.clone()];
+    rig.screen.0.borrow_mut().host = Some(terminal.clone());
+    let seen = rig.session.observe().unwrap();
+    let outcome = rig.session.step(&click(SAVE), &seen).unwrap();
+    assert_eq!(outcome, Outcome::Refused(Refusal::OwnTerminal));
+    assert!(rig.input.0.borrow().is_empty());
+
+    // It can still leave, and is not offered the way back.
+    let switch = AgentAction::SwitchWindow {
+        window: "0xother".into(),
+    };
+    let outcome = rig.session.step(&switch, &seen).unwrap();
+    assert_eq!(outcome, Outcome::Executed);
+    rig.screen.0.borrow_mut().others = vec![window()];
+    assert_eq!(rig.session.observe().unwrap().others, Vec::new());
+}

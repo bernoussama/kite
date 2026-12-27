@@ -537,6 +537,10 @@ impl ScreenCapture for WithoutKite {
         self.screen.focus(window)
     }
 
+    fn runs_kite(&mut self, window: &WindowIdentity) -> bool {
+        self.screen.runs_kite(window)
+    }
+
     fn windows(&mut self) -> OsResult<Vec<WindowIdentity>> {
         self.screen.windows()
     }

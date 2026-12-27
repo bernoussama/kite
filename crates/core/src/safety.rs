@@ -139,6 +139,11 @@ pub enum Refusal {
     NotApproved,
     #[error("invalid action: {0}")]
     Invalid(String),
+    #[error(
+        "that window is the terminal running Kite. Switch to another window first, \
+         with switch_window"
+    )]
+    OwnTerminal,
 }
 
 /// An action waiting for its countdown or for a yes.

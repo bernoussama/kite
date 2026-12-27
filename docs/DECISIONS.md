@@ -240,3 +240,10 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Why**: The model was told only about the focused window. The idea is from Skybleed's target list. The owner approved sending titles.
 - **Cost**: The titles of all open windows go to the model provider, and into traces.
 - **Rejected alternatives**: Class names without titles, which cannot tell two windows of one app apart.
+
+### 2026-12-27: Kite does not touch the terminal it was started from
+
+- **Choice**: When Kite was started from a terminal, that window is not listed for switching and input to it is refused. Switching away stays allowed.
+- **Why**: A real run switched to "the terminal", typed commands into the one running Kite, where nothing ran them, and ended Kite with Ctrl+C.
+- **Cost**: A terminal that serves every window from one process is refused as a whole. With only that window focused, the model has to switch away before it can open anything.
+- **Rejected alternatives**: Telling the model in the prompt, which screen text can override.
