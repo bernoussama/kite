@@ -1099,6 +1099,7 @@ dependencies = [
  "base64 0.22.1",
  "cpal",
  "earshot",
+ "getrandom 0.4.4",
  "hound",
  "image",
  "kite-core",

@@ -220,3 +220,10 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Add French risky words and 2–4 word phrases to `crates/core/src/safety.rs`, with dependency-free `tokens()` folding (lowercase, NFC/NFD combining-mark removal, `œ`→`oe`, `æ`→`ae`) reused by `risky_word`, `is_sending_field`, `is_search`, `backs_out` and `command_word`. `effacer`/`clear` is risky except when clearing a search/filter/query/input/text target. Ambiguous French words (`poster`, `tweeter`) stay out of the unqualified single-word list so English labels such as `"Movie poster"` and `"Audio tweeter"` stay harmless, while matching as whole labels (`"Poster"`, `"Tweeter"`) or French phrases (`"Poster maintenant"`, `"J'achète"`, `"Je confirme"`, etc.).
 - **Why**: French labels, accents (NFC, NFD, uppercase, ligatures) and conjugated button text must trigger the same explicit approval as English ones without adding a Unicode dependency or flagging harmless English labels.
 - **Rejected alternatives**: Adding a Unicode normalization crate; normalizing input only at call sites; putting `"poster"` or `"tweeter"` in the unqualified single-word list.
+
+### 2026-12-27: One warm OpenCode server, not one per turn
+
+- **Choice**: Kite starts `opencode serve --stdio` once, with a random password, and sends each turn to the session's `generate` endpoint. It offers the model no tools and adds nothing to the history.
+- **Why**: Against a local stand-in model, `opencode run --standalone` plus `session delete` cost 3.9 to 5.7 s a turn before the model's own time. A warm server costs about 0.1 s.
+- **Cost**: The first turn after a start still takes about 5 s. A change to the OpenCode configuration needs a Kite restart. The reply arrives whole, as it did before.
+- **Rejected alternatives**: `opencode run --server`, which still boots a CLI (1.3 s); the background service, which ignores the per-run agent.

@@ -4,6 +4,7 @@
 
 use crate::compositor::StrokeMeta;
 use crate::config::{CliTool, ProviderConfig, Thinking};
+use crate::opencode;
 pub use crate::protocol::TOOL_NAME;
 use crate::protocol::{self, AnthropicSseParser, OpenAiSseParser, ProtocolEvent};
 use base64::Engine;
@@ -602,6 +603,10 @@ impl LlmProvider for AnthropicProvider {
 ///
 /// Whatever is on the screen reaches the prompt, so a page can try to give it orders. It gets
 /// no tools of its own: only Kite may act, through its safety gate.
+fn server_only() -> ProviderError {
+    ProviderError::Cli("OpenCode turns go to its server".into())
+}
+
 pub struct CliProvider {
     tool: CliTool,
     model: Option<String>,
@@ -609,10 +614,6 @@ pub struct CliProvider {
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const CLI_LIST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// An agent that may do nothing, in a session that is never shared. Added to the user's own
-/// configuration for one process, so their accounts and models still work.
-const OPENCODE_CONFIG: &str = r#"{"share":"disabled","agent":{"kite":{"mode":"primary","prompt":"You control a desktop only through the JSON you answer with.","permission":{"*":"deny"}}}}"#;
 
 impl CliProvider {
     pub fn new(tool: CliTool, model: Option<String>) -> Self {
@@ -625,6 +626,18 @@ impl CliProvider {
 
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    /// For OpenCode the thinking level is part of the model's name, replacing any typed there.
+    fn opencode_model(&self, thinking: Option<Thinking>) -> Result<Option<String>, ProviderError> {
+        let Some(level) = thinking.map(Thinking::name) else {
+            return Ok(self.model.clone());
+        };
+        let name = self.model.as_deref().and_then(|m| m.split('#').next());
+        let name = name.ok_or_else(|| {
+            ProviderError::Cli("choose an OpenCode model to set its thinking".into())
+        })?;
+        Ok(Some(format!("{name}#{level}")))
     }
 
     fn prompt(&self, request: &TurnRequest) -> String {
@@ -684,18 +697,8 @@ impl CliProvider {
                     command.arg("--image").arg(path);
                 }
             }
-            CliTool::OpenCode => {
-                command.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG);
-                // The background service would not see that configuration.
-                command.args(["run", "--standalone", "--agent", "kite", "--format", "json"]);
-                command.args(["--archived", "--title", "Kite", "--session"]);
-                command.arg(opencode_session(dir));
-                for path in write_pictures(request, dir)? {
-                    command.arg("--file").arg(path);
-                }
-            }
+            CliTool::OpenCode => return Err(server_only()),
         }
-        let mut model = self.model.clone();
         if let Some(level) = request.thinking.map(Thinking::name) {
             match self.tool {
                 CliTool::Claude => {
@@ -705,17 +708,10 @@ impl CliProvider {
                     command.arg("-c");
                     command.arg(format!("model_reasoning_effort=\"{level}\""));
                 }
-                // The level is part of the model's name, replacing any level typed there.
-                CliTool::OpenCode => {
-                    let name = model.as_deref().and_then(|m| m.split('#').next());
-                    let name = name.ok_or_else(|| {
-                        ProviderError::Cli("choose an OpenCode model to set its thinking".into())
-                    })?;
-                    model = Some(format!("{name}#{level}"));
-                }
+                CliTool::OpenCode => return Err(server_only()),
             }
         }
-        if let Some(model) = model {
+        if let Some(model) = &self.model {
             command.arg("--model").arg(model);
         }
         if self.tool == CliTool::Codex {
@@ -730,20 +726,23 @@ impl LlmProvider for CliProvider {
         &'a self,
         request: &TurnRequest,
     ) -> Result<Box<dyn Iterator<Item = ActionResult> + 'a>, ProviderError> {
-        let temp = tempfile::Builder::new()
-            .prefix("kite")
-            .tempdir()
-            .map_err(|err| ProviderError::Cli(format!("cannot create temp dir: {err}")))?;
-        let (command, input) = self.command(request, temp.path())?;
-        let output = run_cli(self.tool, command, Some(&input), CLI_TIMEOUT);
-        if self.tool == CliTool::OpenCode {
-            // It saves every session, screenshots included, and has no option not to.
-            let mut delete = Command::new(self.tool.program());
-            delete.args(["session", "delete", "--standalone"]);
-            delete.arg(opencode_session(temp.path()));
-            let _ = run_cli(self.tool, delete, None, CLI_LIST_TIMEOUT);
-        }
-        let text = cli_reply(self.tool, &output?);
+        let text = match self.tool {
+            CliTool::OpenCode => {
+                let model = self.opencode_model(request.thinking)?;
+                let prompt = self.prompt(request);
+                let pictures = request.pictures();
+                opencode::generate(model.as_deref(), &prompt, pictures, CLI_TIMEOUT)?
+            }
+            CliTool::Claude | CliTool::Codex => {
+                let temp = tempfile::Builder::new()
+                    .prefix("kite")
+                    .tempdir()
+                    .map_err(|err| ProviderError::Cli(format!("cannot create temp dir: {err}")))?;
+                let (command, input) = self.command(request, temp.path())?;
+                let output = run_cli(self.tool, command, Some(&input), CLI_TIMEOUT)?;
+                cli_reply(self.tool, &output)
+            }
+        };
         if text.trim().is_empty() {
             return Err(ProviderError::Cli(format!(
                 "{} produced no output",
@@ -794,12 +793,6 @@ fn codex_models(catalogue: &str) -> Result<Vec<String>, ProviderError> {
     Ok(visible.map(|m| m.slug).collect())
 }
 
-/// Kite picks the session's id, so it can delete the session however the run ended.
-fn opencode_session(dir: &Path) -> String {
-    let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    format!("ses_{name}")
-}
-
 fn write_pictures(request: &TurnRequest, dir: &Path) -> Result<Vec<PathBuf>, ProviderError> {
     let write = |(name, jpeg): (&str, &[u8])| {
         let path = dir.join(name);
@@ -836,13 +829,8 @@ fn cli_reply(tool: CliTool, stdout: &str) -> String {
             .filter_map(|event| text(&event["result"]))
             .next_back()
             .unwrap_or_default(),
-        CliTool::OpenCode => events
-            .filter_map(|event| match event["type"].as_str() {
-                Some("text") => text(&event["part"]["text"]),
-                Some("error") => text(&event["error"]["message"]),
-                _ => None,
-            })
-            .collect(),
+        // Turns go to its server; only its model list is run here.
+        CliTool::OpenCode => String::new(),
     }
 }
 
@@ -914,7 +902,7 @@ fn run_cli(
         let stderr_text = String::from_utf8_lossy(&stderr);
         let last_line = stderr_text.lines().rfind(|line| !line.trim().is_empty());
         let detail = match (tool, cli_reply(tool, &stdout_text)) {
-            (CliTool::Claude | CliTool::OpenCode, reply) if !reply.is_empty() => reply,
+            (CliTool::Claude, reply) if !reply.is_empty() => reply,
             _ => last_line.unwrap_or(&stdout_text).to_owned(),
         };
         return Err(ProviderError::Cli(format!(
@@ -1176,11 +1164,6 @@ mod tests {
         let (args, _, pictures) = started(CliTool::Codex);
         assert!(args.contains("--ignore-user-config --sandbox read-only --disable shell_tool"));
         assert!(args.ends_with("--model m -") && pictures == 2);
-
-        let (args, _, pictures) = started(CliTool::OpenCode);
-        assert!(args.contains("--standalone --agent kite") && pictures == 2);
-        let config: Value = serde_json::from_str(OPENCODE_CONFIG).unwrap();
-        assert_eq!(config["agent"]["kite"]["permission"], json!({"*": "deny"}));
     }
 
     #[test]
@@ -1212,10 +1195,12 @@ mod tests {
         let codex = args(CliTool::Codex, None).unwrap();
         assert!(codex.ends_with("-c model_reasoning_effort=\"xhigh\" -"));
         for typed in ["a/b", "a/b#low"] {
-            let opencode = args(CliTool::OpenCode, Some(typed)).unwrap();
-            assert!(opencode.ends_with("--model a/b#xhigh"));
+            let provider = CliProvider::new(CliTool::OpenCode, Some(typed.into()));
+            let model = provider.opencode_model(req.thinking).unwrap();
+            assert_eq!(model.as_deref(), Some("a/b#xhigh"));
         }
-        assert!(args(CliTool::OpenCode, None).is_err());
+        let unnamed = CliProvider::new(CliTool::OpenCode, None);
+        assert!(unnamed.opencode_model(req.thinking).is_err());
     }
 
     #[test]
@@ -1226,17 +1211,6 @@ mod tests {
         );
         assert_eq!(cli_reply(CliTool::Claude, claude), "{\"actions\":[]}");
         assert_eq!(cli_reply(CliTool::Codex, " answer\n"), "answer");
-        let opencode = concat!(
-            "{\"type\":\"step_start\",\"part\":{\"type\":\"step-start\"}}\n",
-            "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"answer\"}}\n"
-        );
-        assert_eq!(cli_reply(CliTool::OpenCode, opencode), "answer");
-        let failed = "{\"type\":\"error\",\"error\":{\"message\":\"Model unavailable: a/b\"}}";
-        assert_eq!(
-            cli_reply(CliTool::OpenCode, failed),
-            "Model unavailable: a/b"
-        );
-
         let catalogue =
             r#"{"models":[{"slug":"a","visibility":"list"},{"slug":"b","visibility":"hide"}]}"#;
         assert_eq!(codex_models(catalogue).unwrap(), ["a"]);
