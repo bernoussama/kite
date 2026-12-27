@@ -119,8 +119,8 @@ Codex without a shell, without your `config.toml` (so without your MCP servers, 
 unless you pick one) and in its read-only sandbox.
 
 - Pick a model that accepts images. OpenCode also lists models that do not, and those cannot see the screen.
-- OpenCode saves every session, so Kite deletes its own after each turn. Traces of a screenshot can stay in
-  unused space of OpenCode's database file until it is overwritten.
+- Kite keeps one private OpenCode server running, so the first request after a start takes a few seconds longer than
+  the rest. Restart Kite after changing OpenCode's configuration. No screenshot is saved in an OpenCode session.
 - Claude Code cannot list its models, so Kite offers the aliases for the latest ones.
 - Not every model has every thinking level. OpenCode and most APIs refuse one a model lacks. OpenCode needs a chosen model
   to set a level; for a level of its own, leave Thinking on Default and type `provider/model#level` as the model.
