@@ -719,3 +719,102 @@ fn what_an_action_touched_is_the_same_in_the_history_and_the_trace() {
     let did = trace.lines().find(|l| l.contains("\"did\"")).unwrap();
     assert!(did.contains(r#""name":"Save""#), "{did}");
 }
+
+/// Run one batch that clicks Save, then types, where the click leaves the keyboard on `focus`
+/// in the window at `window`.
+fn click_then_type(focus: &'static str, window: &'static str) -> (RunSummary, Vec<InputOp>) {
+    let mut rig = Rig::new(SafetyGate::drive());
+    set_focus(&rig.ax, SAVE);
+    let typed = AgentAction::TypeText { text: "me".into() };
+    let provider = ScriptedFakeProvider::new(vec![vec![click(SAVE), typed], vec![done("ok")]]);
+    let (ax, screen) = (rig.ax.clone(), rig.screen.clone());
+    let mut runner = AgentRunner::new(Box::new(provider), rig.config());
+    let summary = runner
+        .run(
+            &mut rig.session,
+            request("type me", RunMode::Drive),
+            move |event| {
+                if matches!(
+                    event,
+                    RunEvent::ActionExecuted(AgentAction::Click { .. }, _)
+                ) {
+                    set_focus(&ax, focus);
+                    screen.0.borrow_mut().window.as_mut().unwrap().address = window.into();
+                }
+            },
+        )
+        .unwrap();
+    let ops = rig.input.0.borrow().clone();
+    (summary, ops)
+}
+
+fn set_focus(ax: &FakeAccessibility, id: &str) {
+    for node in &mut ax.0.borrow_mut().nodes {
+        node.focused = node.id == id;
+    }
+}
+
+#[test]
+fn keys_follow_kites_own_step_only_into_a_field_of_the_same_window() {
+    let (summary, ops) = click_then_type(EMAIL, "0xfake");
+    assert_eq!(summary.refused, 0);
+    assert!(
+        matches!(ops.as_slice(), [_, InputOp::TypeText(t)] if t == "me"),
+        "{ops:?}"
+    );
+
+    for (focus, window) in [(DELETE, "0xfake"), (EMAIL, "0xother")] {
+        let (summary, ops) = click_then_type(focus, window);
+        assert_eq!(summary.refused, 1, "{focus} {window}");
+        assert_eq!(ops.len(), 1, "nothing was typed into {focus} {window}");
+    }
+}
+
+#[test]
+fn a_run_stops_when_its_steps_change_nothing_or_go_in_circles() {
+    let drive = |turns: Vec<Vec<AgentAction>>, toggles: bool| {
+        let mut rig = Rig::new(SafetyGate::drive());
+        let provider = ScriptedFakeProvider::new(turns);
+        let screen = rig.screen.clone();
+        let mut lit = false;
+        let mut runner = AgentRunner::new(Box::new(provider), rig.config());
+        runner
+            .run(
+                &mut rig.session,
+                request("save", RunMode::Drive),
+                move |event| {
+                    if toggles && matches!(event, RunEvent::ActionExecuted(..)) {
+                        lit = !lit;
+                        let corner = PixelRect {
+                            x: 0,
+                            y: 0,
+                            w: 8,
+                            h: 8,
+                        };
+                        let color = [if lit { 255 } else { 32 }; 3];
+                        screen.0.borrow_mut().frame.fill(corner, color);
+                    }
+                },
+            )
+            .unwrap()
+    };
+    let same = vec![vec![click(SAVE)]; 6];
+    let dead = drive(same.clone(), false);
+    assert_eq!((dead.outcome, dead.executed), (RunOutcome::LoopDetected, 2));
+
+    let different = vec![
+        vec![click(SAVE)],
+        vec![click(EMAIL)],
+        vec![click(SAVE), click(SAVE)],
+        vec![done("never asked")],
+    ];
+    let dead = drive(different, false);
+    assert_eq!((dead.outcome, dead.turns), (RunOutcome::NoEffect, 3));
+
+    // Off to on, on to off, and then off to on again.
+    let circling = drive(same, true);
+    assert_eq!(
+        (circling.outcome, circling.executed),
+        (RunOutcome::LoopDetected, 3)
+    );
+}

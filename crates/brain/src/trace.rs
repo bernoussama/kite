@@ -91,6 +91,11 @@ impl Trace {
         });
     }
 
+    /// Keys were judged against a fresh look, after Kite's own step moved the keyboard.
+    pub fn regrounded(&self) {
+        self.step(json!({"step": "regrounded"}));
+    }
+
     pub fn end(&self, outcome: &str) {
         self.step(json!({"step": "end", "outcome": outcome}));
     }

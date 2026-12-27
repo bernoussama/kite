@@ -377,6 +377,25 @@ impl ScreenSnapshot {
         self.moving = tiles.tiles.iter().map(|t| t.revision > before).collect();
     }
 
+    /// Equal when nothing a model is shown differs: pixels, window title and elements.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        for tile in &self.tiles.tiles {
+            hasher.update(tile.hash.as_bytes());
+        }
+        let shown = (self.window.as_ref(), self.tree.nodes());
+        // Plain data with string keys, which always serializes.
+        hasher.update(&serde_json::to_vec(&shown).unwrap_or_default());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// In the same window, has the keyboard moved to a field that can be typed in?
+    pub fn focus_moved_to_field(&self, now: &Self) -> bool {
+        self.check_window(now).is_ok()
+            && self.check_focus(now).is_err()
+            && now.tree.focused().is_some_and(|n| n.editable)
+    }
+
     pub fn moves(&self) -> bool {
         self.moving.contains(&true)
     }

@@ -12,12 +12,14 @@ use kite_core::annotation::Stroke;
 use kite_core::landing::Landing;
 use kite_core::os::{PlatformError, StopChannel};
 use kite_core::safety::{ANSWER_SECS, Answer, Ask, COUNTDOWN_SECS, Refusal};
-use kite_core::screen_graph::{ProcessRef, ScreenSnapshot};
+use kite_core::screen_graph::{ProcessRef, ScreenSnapshot, Stale};
 use kite_core::session::{Outcome, Session};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How many turns without any permitted action before stopping.
+/// How many turns in a row without any permitted action, or without any visible effect, before
+/// stopping.
 pub const MAX_CONSECUTIVE_STALLS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +65,10 @@ pub enum RunOutcome {
     Done(String),
     Stopped(StopChannel),
     RepeatedRefusals,
+    /// Steps ran, and again and again the screen stayed as it was.
+    NoEffect,
+    /// The same steps on the same screen led to the same screen as before.
+    LoopDetected,
     MaxTurns,
 }
 
@@ -72,6 +78,8 @@ impl RunOutcome {
             Self::Done(_) => "done",
             Self::Stopped(_) => "stopped",
             Self::RepeatedRefusals => "repeated_refusals",
+            Self::NoEffect => "no_effect",
+            Self::LoopDetected => "loop_detected",
             Self::MaxTurns => "max_turns",
         }
     }
@@ -110,8 +118,6 @@ const REMEMBERED: usize = 6;
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 /// The latest steps of a request that later ones are told about.
 const REMEMBERED_STEPS: usize = 12;
-/// Time for the screen to follow the last step, before the model checks its work on it.
-const SETTLE: Duration = Duration::from_millis(500);
 
 struct Exchange {
     at: Instant,
@@ -281,6 +287,10 @@ impl AgentRunner {
         let asked = format!("{}{}", self.conversation.recall(), initial_user_text(req));
         let mut history = vec![HistoryTurn::user(asked)];
         let mut stalled_turns = 0usize;
+        let mut unchanged_turns = 0usize;
+        // The screen the last turn acted on, and what it ran there.
+        let mut last_steps: Option<([u8; 32], String)> = None;
+        let mut effects = HashSet::new();
 
         while tally.turns < self.config.max_turns {
             // Without this a stop between turns would send one more screenshot out.
@@ -289,8 +299,42 @@ impl AgentRunner {
                 return Ok(RunOutcome::Stopped(channel));
             }
             on_event(RunEvent::Observing);
+            if last_steps.is_some() {
+                match session.settle() {
+                    Ok(()) => {}
+                    Err(PlatformError::Stopped(channel)) => {
+                        on_event(RunEvent::Refused(Refusal::Stopped(channel)));
+                        return Ok(RunOutcome::Stopped(channel));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             let seen = Arc::new(session.look()?);
             on_event(RunEvent::Observed(seen.clone()));
+            if let Some((before, steps)) = last_steps.take() {
+                let after = seen.fingerprint();
+                let unchanged = before == after;
+                unchanged_turns = if unchanged { unchanged_turns + 1 } else { 0 };
+                let stop = if unchanged_turns >= MAX_CONSECUTIVE_STALLS {
+                    Some((RunOutcome::NoEffect, "Nothing changed after"))
+                } else if !effects.insert((before, steps.clone(), after)) {
+                    Some((
+                        RunOutcome::LoopDetected,
+                        "The same steps did the same as before",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((outcome, why)) = stop {
+                    on_event(RunEvent::Error(format!("Stopped. {why}: {steps}")));
+                    return Ok(outcome);
+                }
+                if unchanged && let Some(turn) = history.last_mut() {
+                    turn.text.push_str(
+                        "\nYour last steps changed nothing on the screen. Do not repeat them; try another way.",
+                    );
+                }
+            }
             let composed =
                 compositor::compose(seen.frame(), &req.strokes, self.config.image_max_width)?;
             let request = TurnRequest {
@@ -341,6 +385,10 @@ impl AgentRunner {
             let mut progressed = false;
             // Steps on the user's machine whose effect the model has not seen.
             let mut unchecked = false;
+            let mut ran: Vec<String> = Vec::new();
+            // What keys are judged against: the model's screen, until one of its own steps
+            // moves the keyboard to a field.
+            let mut keys_seen = seen.clone();
             let mut summaries: Vec<String> = Vec::new();
             for action in &actions {
                 if let AgentAction::Done { summary } = action
@@ -350,25 +398,53 @@ impl AgentRunner {
                     feedback.push(format!(
                         "You called it done ({summary:?}) before seeing what your steps did. The fresh observation shows it. If the request is fulfilled, reply with done alone. If not, carry on."
                     ));
-                    if let Err(refusal) = session.pause(SETTLE) {
-                        on_event(RunEvent::Refused(refusal.clone()));
-                        if let Refusal::Stopped(channel) = refusal {
-                            return Ok(RunOutcome::Stopped(channel));
-                        }
-                    }
                     break;
                 }
-                let approval = match &mut self.answers {
-                    Some(user) => Approval::User(user),
-                    None if self.config.headless_deny_confirm => Approval::Nobody,
-                    None => Approval::Always,
+                let keys = matches!(
+                    action,
+                    AgentAction::TypeText { .. } | AgentAction::KeyChord { .. }
+                );
+                let basis = if keys {
+                    keys_seen.clone()
+                } else {
+                    seen.clone()
                 };
-                let applied = apply_action(session, &seen, action, approval, on_event)?;
+                let mut applied = apply_action(
+                    session,
+                    &basis,
+                    action,
+                    approval(&mut self.answers, &self.config),
+                    on_event,
+                )?;
+                if keys
+                    && unchecked
+                    && matches!(
+                        applied,
+                        Applied::Refused {
+                            refusal: Refusal::Stale(Stale::Focus),
+                            ..
+                        }
+                    )
+                    && let Some(now) = reground(session, &basis)?
+                {
+                    keys_seen = Arc::new(now);
+                    trace.regrounded();
+                    applied = apply_action(
+                        session,
+                        &keys_seen,
+                        action,
+                        approval(&mut self.answers, &self.config),
+                        on_event,
+                    )?;
+                }
                 let described = describe_step(action, session.landings());
                 let done = match applied {
                     Applied::Executed { guide, done } => {
                         tally.executed += 1;
-                        unchecked |= acts(action);
+                        if acts(action) {
+                            unchecked = true;
+                            ran.push(described.clone());
+                        }
                         if let Some(commands) = guide {
                             on_event(RunEvent::GuideDraw(commands));
                         }
@@ -423,6 +499,9 @@ impl AgentRunner {
                 tally.steps.push(described);
             }
 
+            if !ran.is_empty() {
+                last_steps = Some((seen.fingerprint(), ran.join("; ")));
+            }
             if !actions.is_empty() {
                 history.push(HistoryTurn::assistant(if summaries.is_empty() {
                     let planned: Vec<_> = actions.iter().map(describe_action).collect();
@@ -450,6 +529,30 @@ impl AgentRunner {
             self.config.max_turns
         )));
         Ok(RunOutcome::MaxTurns)
+    }
+}
+
+/// Look again once the screen stands still. `Some` if the keyboard is now in a field of the
+/// same window, so keys can be judged against this look. The gate still weighs their risk.
+fn reground(
+    session: &mut Session,
+    seen: &ScreenSnapshot,
+) -> Result<Option<ScreenSnapshot>, PlatformError> {
+    match session.settle() {
+        Ok(()) => {}
+        // The next step reports it.
+        Err(PlatformError::Stopped(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let now = session.look()?;
+    Ok(seen.focus_moved_to_field(&now).then_some(now))
+}
+
+fn approval<'a>(answers: &'a mut Option<Answers>, config: &BrainConfig) -> Approval<'a> {
+    match answers {
+        Some(user) => Approval::User(user),
+        None if config.headless_deny_confirm => Approval::Nobody,
+        None => Approval::Always,
     }
 }
 

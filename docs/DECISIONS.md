@@ -220,3 +220,19 @@ Append-only log of non-obvious tradeoffs. New entries go at the bottom.
 - **Choice**: Add French risky words and 2–4 word phrases to `crates/core/src/safety.rs`, with dependency-free `tokens()` folding (lowercase, NFC/NFD combining-mark removal, `œ`→`oe`, `æ`→`ae`) reused by `risky_word`, `is_sending_field`, `is_search`, `backs_out` and `command_word`. `effacer`/`clear` is risky except when clearing a search/filter/query/input/text target. Ambiguous French words (`poster`, `tweeter`) stay out of the unqualified single-word list so English labels such as `"Movie poster"` and `"Audio tweeter"` stay harmless, while matching as whole labels (`"Poster"`, `"Tweeter"`) or French phrases (`"Poster maintenant"`, `"J'achète"`, `"Je confirme"`, etc.).
 - **Why**: French labels, accents (NFC, NFD, uppercase, ligatures) and conjugated button text must trigger the same explicit approval as English ones without adding a Unicode dependency or flagging harmless English labels.
 - **Rejected alternatives**: Adding a Unicode normalization crate; normalizing input only at call sites; putting `"poster"` or `"tweeter"` in the unqualified single-word list.
+
+### 2026-12-27: Keys may follow Kite's own step into a field
+
+- **Choice**: When a `type_text` or `key_chord` is refused because the keyboard focus moved, and an earlier step of the same batch ran, Kite waits for the screen to stand still, looks again, and judges the keys against that look if the window is the same and the focus is in an editable field. Clicks, scrolls, drags and AT-SPI actions are still judged against the screen the model saw. The risk gate runs as before.
+- **Why**: In local traces 15 of 29 stale refusals followed Kite's own step. Each cost a model turn of about 5.5 s. A click into a field followed by typing is the clearest case.
+- **Cost**: The model has not seen the field the keys go into.
+- **Rejected alternatives**: Re-grounding on any focus move in the same window (would recover 8 of the 15 instead of 2, but lets keys follow focus anywhere the model never looked); crossing to another window (5 of the 15); settling between every step (about 0.4 s on each of 127 steps to save two turns).
+- **Credit**: Settle, then re-locate is taken from [Skybleed](https://github.com/ribelo/skybleed) (MIT).
+
+### 2026-12-27: Stop when steps have no effect or go in circles
+
+- **Choice**: After a turn that acted, Kite waits for the screen to stand still (300 ms unchanged, at most 2 s) before the next look. If pixels, window and elements are exactly as before, the model is told. Three such turns in a row end the run (`no_effect`). The same steps on the same screen leading to the same screen twice end it too (`loop_detected`).
+- **Why**: An executed action counted as progress even when nothing happened, so `MAX_CONSECUTIVE_STALLS` never caught a dead click. Replayed on local traces, the loop rule fires in 2 of 33 runs, both of which failed anyway after 7 and 3 more turns.
+- **Cost**: Up to 2 s after each acting turn on a screen with video, and a blink of the overlay for each capture. A step whose effect cannot be seen, such as a global media key pressed twice, stops the run. A blinking caret or a clock hides a dead step.
+- **Rejected alternatives**: Masking changing tiles (more code, and it can hide a real one-character effect); stopping at the first unchanged screen.
+- **Credit**: `NoEffect` and `LoopDetected` are taken from Skybleed.
